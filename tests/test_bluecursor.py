@@ -118,8 +118,8 @@ class TestBlueCursorUnit(unittest.TestCase):
         surf.flush()
 
         data = bytes(surf.get_data())
-        # Verify border top-left pixel (x=1, y=1) has blue channel > 0 and alpha > 0
-        idx = (1 * 1366 + 1) * 4  # BGRA in little-endian ARGB32
+        # Verify border top edge pixel (x=100, y=2) has blue channel > 0 and alpha > 0
+        idx = (2 * 1366 + 100) * 4  # BGRA in little-endian ARGB32
         b, g, r, a = data[idx], data[idx + 1], data[idx + 2], data[idx + 3]
         self.assertGreater(a, 150)
         self.assertGreater(b, r)
@@ -259,7 +259,7 @@ class TestBlueCursorUnit(unittest.TestCase):
             surf.flush()
             data = bytes(surf.get_data())
 
-            idx = (1 * 1366 + 1) * 4
+            idx = (2 * 1366 + 100) * 4
             b, g, r, a = data[idx], data[idx + 1], data[idx + 2], data[idx + 3]
             self.assertGreater(a, 150)
             c_idx = (288 * 1366 + 424) * 4

@@ -26,49 +26,17 @@ from .config import (
 from .xcursor import XcursorSprite, load_cursor_pack, tint_cursor_pack
 
 
-def _perim_point(s: float, w: float, h: float, inset: float = 2.0) -> tuple[float, float]:
-    """Map perimeter distance s in [0, 2*(iw+ih)) clockwise to (x, y)."""
-    x0, y0 = inset, inset
-    iw = max(1.0, w - 2.0 * inset)
-    ih = max(1.0, h - 2.0 * inset)
-    perim = 2.0 * (iw + ih)
-    d = s % perim
-    if d < iw:
-        return (x0 + d, y0)
-    d -= iw
-    if d < ih:
-        return (x0 + iw, y0 + d)
-    d -= ih
-    if d < iw:
-        return (x0 + iw - d, y0 + ih)
-    d -= iw
-    return (x0, y0 + ih - d)
+FRAME_RADIUS = 18.0
+FRAME_GLOW_PX = 22
 
 
-def _trace_perim_segment(
-    cr: cairo.Context, s0: float, s1: float, w: float, h: float, inset: float = 2.0
-) -> None:
-    """Trace perimeter segment [s0, s1] including exact corner vertices."""
-    iw = max(1.0, w - 2.0 * inset)
-    ih = max(1.0, h - 2.0 * inset)
-    perim = 2.0 * (iw + ih)
-    corners = (0.0, iw, iw + ih, 2.0 * iw + ih)
-
-    x_start, y_start = _perim_point(s0, w, h, inset)
-    cr.move_to(x_start, y_start)
-
-    # Collect any corner crossings strictly between s0 and s1
-    k0 = math.floor(s0 / perim)
-    k1 = math.floor(s1 / perim)
-    for k in range(k0, k1 + 1):
-        for c in corners:
-            cs = k * perim + c
-            if s0 < cs < s1:
-                cx, cy = _perim_point(cs, w, h, inset)
-                cr.line_to(cx, cy)
-
-    x_end, y_end = _perim_point(s1, w, h, inset)
-    cr.line_to(x_end, y_end)
+def _rounded_rect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 1.5 * math.pi)
+    cr.close_path()
 
 
 def _ease_in_out_cubic(t: float) -> float:
@@ -243,85 +211,31 @@ class MonitorOverlayWindow(Gtk.Window):
         return cached
 
     def _draw_blue_frame(self, cr: cairo.Context, w: float, h: float, alpha: float, now: float) -> None:
-        # Multi-tone AI takeover perimeter glow & rotating aurora wave using active AITheme palette
+        """One rounded neon line, a narrow inward glow and a light travelling round it."""
         th = self.state.theme
-        pr, pg, pb = th.primary_rgb
-        sr, sg, sb = th.secondary_rgb
-        gr, gg, gb = th.glow_rgb
-        pulse = 0.84 + 0.16 * math.sin(now * 2.1)
-        glow_depth = 26.0
-        base_edge = 0.25 * alpha * pulse
-
-        # Soft ambient peripheral inward glow along all 4 edges
-        for gradient, rx, ry, rw, rh in (
-            (cairo.LinearGradient(0, 0, 0, glow_depth), 0, 0, w, glow_depth),
-            (cairo.LinearGradient(0, h, 0, h - glow_depth), 0, h - glow_depth, w, glow_depth),
-            (cairo.LinearGradient(0, 0, glow_depth, 0), 0, 0, glow_depth, h),
-            (cairo.LinearGradient(w, 0, w - glow_depth, 0), w - glow_depth, 0, glow_depth, h),
-        ):
-            gradient.add_color_stop_rgba(0.0, pr, pg, pb, base_edge)
-            gradient.add_color_stop_rgba(0.45, sr, sg, sb, base_edge * 0.36)
-            gradient.add_color_stop_rgba(1.0, gr, gg, gb, 0.0)
-            cr.set_source(gradient)
-            cr.rectangle(rx, ry, rw, rh)
-            cr.fill()
-
-        # Soft corner vignette blooms
-        for cx, cy in ((0.0, 0.0), (w, 0.0), (0.0, h), (w, h)):
-            cg = cairo.RadialGradient(cx, cy, 2.0, cx, cy, 42.0)
-            cg.add_color_stop_rgba(0.0, sr, sg, sb, 0.28 * alpha * pulse)
-            cg.add_color_stop_rgba(1.0, gr, gg, gb, 0.0)
-            cr.set_source(cg)
-            cr.arc(cx, cy, 42.0, 0, 2 * math.pi)
-            cr.fill()
-
-        # Continuous rotating multi-tone aurora wave along the perimeter
-        inset = 2.0
-        iw = max(1.0, w - 2.0 * inset)
-        ih = max(1.0, h - 2.0 * inset)
-        perim = 2.0 * (iw + ih)
-        segments = 64
-        seg_len = perim / segments
-        phase = now * 1.45
-
+        pulse = 0.86 + 0.14 * math.sin(now * 2.1)
         cr.save()
-        cr.set_line_cap(cairo.LINE_CAP_ROUND)
-        cr.set_line_join(cairo.LINE_JOIN_ROUND)
-        for i in range(segments):
-            s0 = i * seg_len
-            s1 = s0 + seg_len
-            theta = ((i + 0.5) / segments) * 2.0 * math.pi
-            wave = 0.5 + 0.5 * math.sin(2.0 * theta - phase)
-            shimmer = 0.5 + 0.5 * math.cos(3.0 * theta + phase * 0.7)
-            intensity = 0.35 + 0.65 * (wave ** 1.35)
-            mix = min(1.0, 0.68 * wave + 0.28 * shimmer)
 
-            r_col = min(1.0, gr + (sr - gr) * mix)
-            g_col = min(1.0, gg + (sg - gg) * mix)
-            b_col = min(1.0, gb + (sb - gb) * mix)
-
-            # Broad diffuse inward aurora aura
-            _trace_perim_segment(cr, s0, s1, w, h, inset)
-            cr.set_line_width(10.0 + 14.0 * wave)
-            cr.set_source_rgba(r_col, g_col, b_col, 0.22 * intensity * alpha * pulse)
+        # Glow: faint 1px-apart strokes fading inward, so there are no seams or beads.
+        cr.set_line_width(1.6)
+        for i in range(FRAME_GLOW_PX):
+            cr.set_source_rgba(*th.primary_rgb, 0.42 * (1 - i / FRAME_GLOW_PX) ** 2.2 * alpha * pulse)
+            _rounded_rect(cr, i + 0.5, i + 0.5, w - 2 * i - 1, h - 2 * i - 1, max(4.0, FRAME_RADIUS - i * 0.3))
             cr.stroke()
 
-            # Mid luminous bloom
-            _trace_perim_segment(cr, s0, s1, w, h, inset)
-            cr.set_line_width(4.5 + 3.5 * wave)
-            cr.set_source_rgba(r_col, g_col, b_col, 0.44 * intensity * alpha)
-            cr.stroke()
-
-            # Crisp vibrant border edge
-            _trace_perim_segment(cr, s0, s1, w, h, inset)
-            cr.set_line_width(2.4 + 1.2 * wave)
-            cr.set_source_rgba(
-                min(1.0, pr + (sr - pr) * wave + 0.08 * wave),
-                min(1.0, pg + (sg - pg) * wave + 0.08 * wave),
-                min(1.0, pb + (sb - pb) * wave + 0.08 * wave),
-                (0.64 + 0.34 * wave) * alpha,
-            )
-            cr.stroke()
+        # Line: the gradient axis turns, which carries the highlight around the screen.
+        angle = now * 0.9
+        reach = math.hypot(w, h) / 2.0
+        dx, dy = math.cos(angle) * reach, math.sin(angle) * reach
+        sweep = cairo.LinearGradient(w / 2 - dx, h / 2 - dy, w / 2 + dx, h / 2 + dy)
+        highlight = tuple(c + (1.0 - c) * 0.75 for c in th.secondary_rgb)
+        for stop, rgb in ((0.0, th.glow_rgb), (0.3, th.primary_rgb), (0.45, highlight),
+                          (0.6, th.primary_rgb), (1.0, th.glow_rgb)):
+            sweep.add_color_stop_rgba(stop, *rgb, alpha)
+        cr.set_source(sweep)
+        cr.set_line_width(3.0)
+        _rounded_rect(cr, 2.5, 2.5, w - 5, h - 5, FRAME_RADIUS)
+        cr.stroke()
         cr.restore()
 
     def _draw_drag_tether(
