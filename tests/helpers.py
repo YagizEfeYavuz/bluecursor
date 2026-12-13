@@ -12,6 +12,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from bluecursor import daemon as daemon_mod
 
 
+class FakeDialog:
+    def __init__(self) -> None:
+        self.answer = True
+        self.calls: list[tuple[str, str]] = []
+        self.during = None  # hook run while the question is on screen
+
+    def ask(self, agent_label: str, app: str, timeout_s: float = 60.0) -> bool:
+        self.calls.append((agent_label, app))
+        if self.during:
+            self.during()
+        return self.answer
+
+
+FOCUSED = {"cls": "kate", "caption": "Kate", "x": 0, "y": 0, "w": 1366, "h": 768, "active": True}
+
+
 class FakeLock:
     def __init__(self) -> None:
         self.held = False
@@ -46,6 +62,7 @@ def make_daemon():
     lock = FakeLock()
     d._lock = lock
     d._run_on_gtk = lambda fn: fn()
+    d._dialog = FakeDialog()
     d._glide_and_wait = lambda *a, **k: None
 
     state = d.overlay.state
@@ -64,5 +81,5 @@ def make_daemon():
 
     d.kwin.backend_name = "hyprland"
     d.kwin.get_cursor_pos.return_value = (5.0, 5.0)
-    d.kwin.list_windows.return_value = []
+    d.kwin.list_windows.return_value = [dict(FOCUSED)]
     return d, lock

@@ -307,6 +307,8 @@ class HyprlandBridge:
                 "workspace": (c.get("workspace") or {}).get("name", ""),
                 "pid": int(c.get("pid") or 0),
                 "floating": bool(c.get("floating", False)),
+                "fullscreen": bool(c.get("fullscreen", 0)),
+                "focus_rank": int(c.get("focusHistoryID", 0)),
             })
         return out
 

@@ -110,7 +110,7 @@ class BlueCursorClient:
             raise RuntimeError("Empty response from BlueCursor daemon")
         return json.loads(data.decode("utf-8"))
 
-    def request(self, payload: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
+    def request(self, payload: dict[str, Any], timeout: float = 90.0) -> dict[str, Any]:
         self.ensure_daemon()
         return self._raw_request(payload, timeout=timeout)
 

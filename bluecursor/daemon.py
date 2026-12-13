@@ -30,6 +30,7 @@ from .config import (
     detect_compositor_backend,
     resolve_ai_theme,
 )
+from .approval_dialog import ApprovalDialog
 from .context import collect_context
 from .coords import ShotSpace, localize
 from .hyprland_bridge import HyprlandBridge
@@ -38,6 +39,7 @@ from .input_lock import InputLock, default_spawn
 from .kwin_bridge import KWinBridge, capture_screen_image, capture_screenshot
 from .locator import find_text_targets, find_ui_elements, launch_application
 from .overlay import OverlayManager
+from .permissions import AppPermissions, active_app, app_at
 
 
 def _adaptive_duration_ms(
@@ -89,6 +91,8 @@ def lock_hint(profile: str, label: str) -> str:
     return f"Kontrol {label}{_LOCATIVE.get(profile, chr(39) + 'da')} · Esc: geri al"
 
 
+DESKTOP_APP = "masaüstü"  # a click that lands on no window
+APPROVAL_PENDING_ERROR = "kullanıcı onayı bekleniyor"
 # A batch step runs as whoever sent the batch.
 BATCH_INHERITED = ("profile", "label", "color", "space", "client_id")
 
@@ -253,6 +257,9 @@ class BlueCursorDaemon:
         self._lock = InputLock(default_spawn, self._on_lock_released)
         self._interrupted_until = 0.0
         self._held_keys: set[str] = set()
+        self._permissions = AppPermissions()
+        self._dialog = ApprovalDialog()
+        self._awaiting_approval = False
         self._spaces: dict[str, ShotSpace] = {}  # per MCP client: its last screenshot
         self._stop_event = threading.Event()
         self._server_sock: socket.socket | None = None
@@ -289,6 +296,7 @@ class BlueCursorDaemon:
         self._hovering = False
         self._pre_hover_cursor = None
         self._lock.release()
+        self._permissions.reset()
         self._run_on_gtk(self.overlay.deactivate)
 
     def _on_lock_released(self, reason: str) -> None:
@@ -386,6 +394,7 @@ class BlueCursorDaemon:
         instant: bool = False,
         keep_pointer: bool = False,
         silent: bool = False,
+        req: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         self.driver.ensure_connected()
         x, y = self._clamp_xy(x, y)
@@ -398,6 +407,9 @@ class BlueCursorDaemon:
 
         if self._interrupted():
             return _interrupt_result()
+        refusal = self._refuse_app(req or {}, (x, y))
+        if refusal:
+            return refusal
         if not silent:
             eff_dur = 0 if instant else dur
             self._glide_and_wait(x, y, eff_dur, label)
@@ -480,6 +492,9 @@ class BlueCursorDaemon:
 
         if cmd not in ALLOWED_WHEN_INTERRUPTED and self._interrupted():
             return _interrupt_result()
+        # Checked before any lock: the asking command holds them all while it waits.
+        if self._awaiting_approval and cmd not in READONLY_CMDS:
+            return {"ok": False, "error": APPROVAL_PENDING_ERROR}
 
         caller, caller_label = self._caller_identity(req)
         force = bool(req.get("force", False))
@@ -551,6 +566,49 @@ class BlueCursorDaemon:
                 return _interrupt_result()
             res["input_locked"] = locked
         return res
+
+    def _refuse_app(self, req: dict[str, Any], *points: tuple[float, float]) -> dict[str, Any] | None:
+        """None if the user allows the app(s) this input would reach, else the refusal.
+
+        With points, the windows under them; without, the focused window.
+        """
+
+        def targets() -> list[str | None]:
+            windows = self.kwin.list_windows()
+            if points:
+                return [app_at(windows, x, y) or DESKTOP_APP for x, y in points]
+            return [active_app(windows)]
+
+        before = targets()
+        if None in before:
+            return {"ok": False, "error": "odaktaki pencere belirlenemedi"}
+        agent = self._caller_identity(req)[1]
+        asked = False
+        for app in dict.fromkeys(before):
+            allowed = self._permissions.check(f"{agent}:{app}")
+            if allowed is None:
+                allowed = self._ask_user(req, agent, app)
+                self._permissions.record(f"{agent}:{app}", allowed)
+                asked = True
+            if not allowed:
+                return {"ok": False, "error": f"kullanıcı {app} için izin vermedi", "denied": app}
+        # The user had control while answering and may have switched windows.
+        if asked and targets() != before:
+            return {"ok": False, "error": "onay beklerken pencere değişti, ekrana tekrar bak"}
+        return None
+
+    def _ask_user(self, req: dict[str, Any], agent: str, app: str) -> bool:
+        self._awaiting_approval = True
+        try:
+            self._lock.release()
+            self._set_hint("İzin sorusunu yanıtla")
+            return self._dialog.ask(agent, app)
+        finally:
+            self._awaiting_approval = False
+            self._lease.acquire(*self._caller_identity(req), wait_ms=0)
+            locked = self._lock.acquire()
+            th = self.overlay.state.theme
+            self._set_hint(lock_hint(th.name, th.label) if locked else "Girdi kilitlenemedi")
 
     def _to_desktop(self, cmd: str, req: dict[str, Any], space: ShotSpace) -> dict[str, Any]:
         out = dict(req)
@@ -670,6 +728,7 @@ class BlueCursorDaemon:
                     instant=bool(req.get("instant", False)),
                     keep_pointer=bool(req.get("keep_pointer", False)),
                     silent=bool(req.get("silent", False)),
+                    req=req,
                 )
                 click_res["matched"] = target
                 return click_res
@@ -694,6 +753,7 @@ class BlueCursorDaemon:
                     instant=bool(req.get("instant", False)),
                     keep_pointer=bool(req.get("keep_pointer", False)),
                     silent=bool(req.get("silent", False)),
+                    req=req,
                 )
                 click_res["matched"] = target
                 return click_res
@@ -865,6 +925,7 @@ class BlueCursorDaemon:
                     instant=bool(req.get("instant", False)),
                     keep_pointer=bool(req.get("keep_pointer", False)),
                     silent=bool(req.get("silent", False)),
+                    req=req,
                 )
 
             if cmd == "drag":
@@ -873,6 +934,9 @@ class BlueCursorDaemon:
                 x2, y2 = self._clamp_xy(req["x2"], req["y2"])
                 dur = int(req.get("duration_ms") or DEFAULT_DRAG_DURATION_MS)
                 keep_pointer = bool(req.get("keep_pointer", False))
+                refusal = self._refuse_app(req, (x1, y1), (x2, y2))
+                if refusal:
+                    return refusal
 
                 self._glide_and_wait(x1, y1, req.get("move_duration_ms"), "AI • Sürükleniyor")
                 if self._interrupted():
@@ -923,6 +987,9 @@ class BlueCursorDaemon:
                 x, y = self._resolve_target_xy(req, default_current=True)
                 dx = int(req.get("dx", 0))
                 dy = int(req.get("dy", 0))
+                refusal = self._refuse_app(req, (x, y))
+                if refusal:
+                    return refusal
                 keep_pointer = bool(req.get("keep_pointer", False))
                 dur = 0 if req.get("instant") else req.get("duration_ms")
                 if not req.get("silent", False):
@@ -945,6 +1012,9 @@ class BlueCursorDaemon:
             if cmd == "type":
                 self.driver.ensure_connected()
                 text = str(req.get("text", ""))
+                refusal = self._refuse_app(req)
+                if refusal:
+                    return refusal
                 paste = bool(req.get("paste", False))
                 if not req.get("silent", False):
                     self._run_on_gtk(lambda: (
@@ -969,6 +1039,9 @@ class BlueCursorDaemon:
             if cmd == "key":
                 self.driver.ensure_connected()
                 combo = str(req.get("combo", ""))
+                refusal = self._refuse_app(req)
+                if refusal:
+                    return refusal
                 if not req.get("silent", False):
                     self._run_on_gtk(lambda: (
                         self.overlay.activate(f"AI • Tuş: {combo}"),
@@ -980,6 +1053,9 @@ class BlueCursorDaemon:
                 self.driver.ensure_connected()
                 key_name = str(req.get("key", ""))
                 pressed = cmd == "keydown"
+                refusal = self._refuse_app(req) if pressed else None
+                if refusal:
+                    return refusal
                 if not req.get("silent", False):
                     self._run_on_gtk(lambda: (
                         self.overlay.activate(),

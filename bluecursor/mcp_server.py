@@ -335,7 +335,7 @@ def _call_tool(
     default_label: str | None = None,
     default_color: str | None = None,
 ) -> dict[str, Any]:
-    def _send(payload: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
+    def _send(payload: dict[str, Any], timeout: float = 90.0) -> dict[str, Any]:
         body = dict(payload)
         # Coordinates from and to this server are pixels of the last screenshot it showed.
         body.setdefault("space", "screenshot")
@@ -429,7 +429,7 @@ def _call_tool(
             ctx_content.append(_image_content(Path(shot_path)))
         return {"content": ctx_content, "isError": not res.get("ok", False)}
     elif name == "bluecursor_batch":
-        res = _send({"cmd": "batch", **args}, timeout=60.0)
+        res = _send({"cmd": "batch", **args}, timeout=180.0)
         batch_content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
         for step_res in res.get("results") or []:
             shot = Path(str(step_res.get("image") or ""))
