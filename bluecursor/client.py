@@ -279,7 +279,7 @@ def _build_parser() -> argparse.ArgumentParser:
     s_bt.add_argument("--instant", action="store_true", help="Zero glide delay on all steps")
 
     s_mem = sub.add_parser("memory", parents=[common], help="Search memorized PC shortcuts, apps, panels, and UI landmarks")
-    s_mem.add_argument("query", nargs="*", help="Keywords such as 'firefox adres', 'dosya yöneticisi', 'discord mikrofon'")
+    s_mem.add_argument("query", nargs="*", help="Keywords such as 'firefox address bar', 'file manager', 'discord mute'")
     s_mem.add_argument("--category", choices=("shortcuts", "apps", "panels", "ui"), default=None)
     s_mem.add_argument("--app", default=None)
     s_mem.add_argument("--limit", type=int, default=15)

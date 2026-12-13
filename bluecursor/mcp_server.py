@@ -28,7 +28,7 @@ TOOLS = [
     },
     {
         "name": "bluecursor_stop",
-        "description": "End BlueCursor mode: hides the screen border and AI cursor. Call when the task is done, then tell the user exactly: İşlemi bitirdim. Kontrolü geri sana verdim.",
+        "description": "End BlueCursor mode: hides the screen border and AI cursor. Call when the task is done, then tell the user exactly, Turkish users: \"İşlemi bitirdim. Kontrolü geri sana verdim.\" Everyone else, in their language: \"I'm done. You have control again.\"",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {

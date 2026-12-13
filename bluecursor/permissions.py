@@ -8,11 +8,11 @@ from __future__ import annotations
 
 from typing import Any
 
-UNNAMED_APP = "bilinmeyen uygulama"
+from .i18n import t
 
 
 def _name(win: dict[str, Any]) -> str:
-    return str(win.get("cls") or win.get("caption") or UNNAMED_APP)
+    return str(win.get("cls") or win.get("caption") or t("unnamed_app"))
 
 
 def app_at(windows: list[dict[str, Any]], x: float, y: float) -> str | None:

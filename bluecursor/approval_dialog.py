@@ -11,6 +11,8 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import GLib, Gtk, GtkLayerShell
 
+from .i18n import t
+
 
 class ApprovalDialog:
     @staticmethod
@@ -24,10 +26,10 @@ class ApprovalDialog:
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         box.set_border_width(22)
-        box.add(Gtk.Label(label=f"{agent_label}, {app} uygulamasını kullanmak istiyor"))
+        box.add(Gtk.Label(label=t("dialog_question", agent=agent_label, app=app)))
         row = Gtk.Box(spacing=10)
         row.set_halign(Gtk.Align.CENTER)
-        for text, allowed in (("İzin ver", True), ("Reddet", False)):
+        for text, allowed in ((t("allow"), True), (t("deny"), False)):
             button = Gtk.Button(label=text)
             button.connect("clicked", lambda _b, a=allowed: on_answer(a))
             row.add(button)

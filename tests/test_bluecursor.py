@@ -18,6 +18,7 @@ from PIL import Image, ImageDraw
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
+os.environ.setdefault("BLUECURSOR_LANG", "tr")
 
 from bluecursor import mcp_server
 from bluecursor.atlas import build_full_atlas, load_or_build_atlas, merge_window_landmarks, query_atlas, save_atlas

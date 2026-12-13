@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import sys
 from pathlib import Path
 from unittest import mock
@@ -10,6 +11,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from bluecursor import daemon as daemon_mod
+
+# Assertions on messages are written in Turkish; test_i18n covers English.
+os.environ.setdefault("BLUECURSOR_LANG", "tr")
 
 
 class FakeDialog:

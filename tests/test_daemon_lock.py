@@ -11,7 +11,8 @@ from helpers import make_daemon
 
 import cairo
 
-from bluecursor.daemon import INTERRUPT_ERROR, lock_hint
+from bluecursor.daemon import lock_hint
+from bluecursor.i18n import t
 from bluecursor.overlay import MonitorOverlayWindow, OverlayState
 
 
@@ -44,7 +45,7 @@ class TestDaemonLock(unittest.TestCase):
         self.assertFalse(self.d.overlay.state.active)
         for cmd in ("start", "click", "batch", "focus", "launch"):
             res = self.d.handle_command({"cmd": cmd})
-            self.assertEqual(res["error"], INTERRUPT_ERROR, cmd)
+            self.assertEqual(res["error"], t("interrupted"), cmd)
         self.assertTrue(self.d.handle_command({"cmd": "status"})["ok"])
         self.assertTrue(self.d.handle_command({"cmd": "stop"})["ok"])
         self.d.now[0] += 31
@@ -57,7 +58,7 @@ class TestDaemonLock(unittest.TestCase):
 
         self.d.driver.type_text.side_effect = esc_while_typing
         res = self.d.handle_command({"cmd": "type", "text": "a" * 200})
-        self.assertEqual(res["error"], INTERRUPT_ERROR)
+        self.assertEqual(res["error"], t("interrupted"))
         self.assertEqual(self.d.driver.type_text.call_count, 1)
 
     def test_long_text_still_arrives_whole(self):
@@ -76,14 +77,14 @@ class TestDaemonLock(unittest.TestCase):
 
         self.d.driver.move_abs.side_effect = move
         res = self.d.handle_command({"cmd": "drag", "x1": 0, "y1": 0, "x2": 500, "y2": 500, "duration_ms": 30})
-        self.assertEqual(res["error"], INTERRUPT_ERROR)
+        self.assertEqual(res["error"], t("interrupted"))
         self.assertEqual(self.d.driver.button.call_args_list[-1], mock.call("left", False))
         self.assertEqual(len(moves), 3)
 
     def test_esc_before_injection_cancels_click(self):
         self.d._glide_and_wait = lambda *a, **k: self.d._on_lock_released("esc")
         res = self.d.handle_command({"cmd": "click", "x": 1, "y": 1})
-        self.assertEqual(res["error"], INTERRUPT_ERROR)
+        self.assertEqual(res["error"], t("interrupted"))
         self.d.driver.click.assert_not_called()
 
     def test_keys_held_by_the_agent_are_released(self):

@@ -35,6 +35,7 @@ from .approval_dialog import ApprovalDialog
 from .context import collect_context
 from .coords import ShotSpace, localize
 from .hyprland_bridge import HyprlandBridge
+from .i18n import t
 from .input_driver import InputDriver
 from .input_lock import InputLock, default_spawn
 from .kwin_bridge import KWinBridge, capture_screen_image, capture_screenshot
@@ -83,17 +84,14 @@ LOCKING_CMDS = frozenset({
 # Still answered after the user pressed Esc.
 ALLOWED_WHEN_INTERRUPTED = READONLY_CMDS | {"stop", "unlock", "shutdown"}
 INTERRUPT_BLOCK_SEC = 30.0
-INTERRUPT_ERROR = "kullanıcı kontrolü geri aldı, ona sormadan devam etme"
 TYPE_CHUNK = 32  # so an Esc can stop a long text part-way
 _LOCATIVE = {"claude": "'da", "codex": "'te", "antigravity": "'de"}
 
 
 def lock_hint(profile: str, label: str) -> str:
-    return f"Kontrol {label}{_LOCATIVE.get(profile, chr(39) + 'da')} · Esc: geri al"
+    return t("lock_hint", label=label, suffix=_LOCATIVE.get(profile, "'da"))
 
 
-DESKTOP_APP = "masaüstü"  # a click that lands on no window
-APPROVAL_PENDING_ERROR = "kullanıcı onayı bekleniyor"
 # A batch step runs as whoever sent the batch.
 BATCH_INHERITED = ("profile", "label", "color", "space", "client_id")
 
@@ -117,7 +115,7 @@ def acquire_instance_lock(path: Path) -> Any:
 
 
 def _interrupt_result() -> dict[str, Any]:
-    return {"ok": False, "error": INTERRUPT_ERROR, "interrupted": True}
+    return {"ok": False, "error": t("interrupted"), "interrupted": True}
 
 
 class MultiAILease:
@@ -214,7 +212,7 @@ class MultiAILease:
             return {
                 "ok": False,
                 "busy": True,
-                "error": f"İmleç şu an {self._label or self._owner} tarafından kullanılıyor",
+                "error": t("cursor_busy", who=self._label or self._owner),
                 "held_by": self._owner,
                 "held_label": self._label,
                 "expires_in_s": round(max(0.0, self._expires_at - now), 2),
@@ -231,7 +229,7 @@ class MultiAILease:
                 return {
                     "ok": False,
                     "busy": True,
-                    "error": f"Kilit {self._label or self._owner} üzerinde; --force olmadan serbest bırakılamaz",
+                    "error": t("release_denied", who=self._label or self._owner),
                     "held_by": self._owner,
                     "held_label": self._label,
                     "expires_in_s": round(max(0.0, self._expires_at - now), 2),
@@ -254,7 +252,7 @@ class BlueCursorDaemon:
         bridge_cls = HyprlandBridge if backend == "hyprland" else KWinBridge
         self.kwin: Any = bridge_cls(
             on_user_cursor=self._on_user_cursor,
-            on_dbus_start=lambda: self.overlay.activate("AI KONTROL • 2. İMLEÇ"),
+            on_dbus_start=lambda: self.overlay.activate(t("takeover")),
             on_dbus_stop=lambda: self.overlay.deactivate(),
         )
         self.driver = InputDriver(self.kwin)
@@ -287,7 +285,7 @@ class BlueCursorDaemon:
 
     def _show_lock_state(self, locked: bool) -> None:
         th = self.overlay.state.theme
-        self._set_hint(lock_hint(th.name, th.label) if locked else "Girdi kilitlenemedi")
+        self._set_hint(lock_hint(th.name, th.label) if locked else t("lock_failed"))
         self._lock_shown = locked
 
     def _release_held_keys(self) -> None:
@@ -336,7 +334,7 @@ class BlueCursorDaemon:
         # Also catches drops nobody asked for: heartbeat, helper crash, backstop.
         if self._lock_shown and not self._lock.held and self.overlay.state.active:
             self._lock_shown = False
-            self._set_hint("Kontrol geçici olarak sende")
+            self._set_hint(t("lock_paused"))
         return True  # keep the GLib timer
 
     def _on_user_cursor(self, x: float, y: float) -> None:
@@ -421,11 +419,11 @@ class BlueCursorDaemon:
         self.driver.ensure_connected()
         x, y = self._clamp_xy(x, y)
         label = {
-            ("left", 1): "AI • Tıklanıyor",
-            ("left", 2): "AI • Çift Tıklanıyor",
-            ("right", 1): "AI • Sağ Tık",
-            ("middle", 1): "AI • Orta Tık",
-        }.get((button, count), "AI • Tıklanıyor")
+            ("left", 1): t("clicking"),
+            ("left", 2): t("double_clicking"),
+            ("right", 1): t("right_clicking"),
+            ("middle", 1): t("middle_clicking"),
+        }.get((button, count), t("clicking"))
 
         if self._interrupted():
             return _interrupt_result()
@@ -477,7 +475,7 @@ class BlueCursorDaemon:
 
         def start_glide() -> None:
             if not self.overlay.state.active:
-                self.overlay.activate(status or "AI KONTROL • 2. İMLEÇ")
+                self.overlay.activate(status or t("takeover"))
             elif status:
                 self.overlay.set_status(status)
             dur = _adaptive_duration_ms(
@@ -528,7 +526,7 @@ class BlueCursorDaemon:
             return _interrupt_result()
         # Checked before any lock: the asking command holds them all while it waits.
         if self._awaiting_approval and cmd not in READONLY_CMDS:
-            return {"ok": False, "error": APPROVAL_PENDING_ERROR}
+            return {"ok": False, "error": t("approval_pending")}
 
         caller, caller_label = self._caller_identity(req)
         force = bool(req.get("force", False))
@@ -616,12 +614,12 @@ class BlueCursorDaemon:
         def targets() -> list[str | None]:
             windows = self.kwin.list_windows()
             if points:
-                return [app_at(windows, x, y) or DESKTOP_APP for x, y in points]
+                return [app_at(windows, x, y) or t("desktop") for x, y in points]
             return [active_app(windows)]
 
         before = targets()
         if None in before:
-            return {"ok": False, "error": "odaktaki pencere belirlenemedi"}
+            return {"ok": False, "error": t("no_focus")}
         agent = self._caller_identity(req)[1]
         asked = False
         for app in dict.fromkeys(before):
@@ -631,10 +629,10 @@ class BlueCursorDaemon:
                 self._permissions.record(f"{agent}:{app}", allowed)
                 asked = True
             if not allowed:
-                return {"ok": False, "error": f"kullanıcı {app} için izin vermedi", "denied": app}
+                return {"ok": False, "error": t("denied", app=app), "denied": app}
         # The user had control while answering and may have switched windows.
         if asked and targets() != before:
-            return {"ok": False, "error": "onay beklerken pencere değişti, ekrana tekrar bak"}
+            return {"ok": False, "error": t("window_changed")}
         return None
 
     def _ask_user(self, req: dict[str, Any], agent: str, app: str) -> bool:
@@ -643,7 +641,7 @@ class BlueCursorDaemon:
         try:
             self._lock_shown = False
             self._lock.release()
-            self._set_hint("İzin sorusunu yanıtla")
+            self._set_hint(t("lock_asking"))
             allowed = self._dialog.ask(agent, app)
             return allowed
         finally:
@@ -652,7 +650,7 @@ class BlueCursorDaemon:
             if allowed:
                 self._show_lock_state(self._lock.acquire())
             else:
-                self._set_hint("Kontrol sende")  # refused: input stays free
+                self._set_hint(t("lock_free"))  # refused: input stays free
 
     def _to_desktop(self, cmd: str, req: dict[str, Any], space: ShotSpace) -> dict[str, Any]:
         out = dict(req)
@@ -891,7 +889,7 @@ class BlueCursorDaemon:
                 info = self.driver.ensure_connected()
                 self.driver.refresh_geometry()
                 th = self.overlay.state.theme
-                status_text = req.get("status") or f"{th.label} • 2. İMLEÇ"
+                status_text = req.get("status") or t("second_cursor", label=th.label)
                 badge = req.get("badge")
                 def _act() -> None:
                     if badge is not None:
@@ -922,7 +920,7 @@ class BlueCursorDaemon:
                 x, y = self._resolve_target_xy(req)
                 if not req.get("silent", False):
                     dur = 0 if req.get("instant") else req.get("duration_ms")
-                    self._glide_and_wait(x, y, dur, "AI • İmleç Hareket Ediyor")
+                    self._glide_and_wait(x, y, dur, t("moving"))
                 else:
                     self.overlay.state.cursor_x = x
                     self.overlay.state.cursor_y = y
@@ -932,7 +930,7 @@ class BlueCursorDaemon:
                 self.driver.ensure_connected()
                 x, y = self._resolve_target_xy(req)
                 dur = 0 if req.get("instant") else req.get("duration_ms")
-                self._glide_and_wait(x, y, dur, "AI • Üzerine Geliniyor")
+                self._glide_and_wait(x, y, dur, t("hovering"))
                 if self._interrupted():
                     return _interrupt_result()
                 cur_user = self._fresh_user_cursor()
@@ -982,7 +980,7 @@ class BlueCursorDaemon:
                 if refusal:
                     return refusal
 
-                self._glide_and_wait(x1, y1, req.get("move_duration_ms"), "AI • Sürükleniyor")
+                self._glide_and_wait(x1, y1, req.get("move_duration_ms"), t("dragging"))
                 if self._interrupted():
                     return _interrupt_result()
                 restore_to = None if keep_pointer else self._fresh_user_cursor()
@@ -1001,8 +999,8 @@ class BlueCursorDaemon:
                         for i in range(1, steps + 1):
                             if self._interrupted():
                                 break
-                            t = i / float(steps)
-                            e = 4 * t * t * t if t < 0.5 else 1 - ((-2 * t + 2) ** 3) / 2
+                            frac = i / float(steps)
+                            e = 4 * frac**3 if frac < 0.5 else 1 - ((-2 * frac + 2) ** 3) / 2
                             ix = x1 + (x2 - x1) * e
                             iy = y1 + (y2 - y1) * e
                             self.driver.move_abs(ix, iy)
@@ -1037,7 +1035,7 @@ class BlueCursorDaemon:
                 keep_pointer = bool(req.get("keep_pointer", False))
                 dur = 0 if req.get("instant") else req.get("duration_ms")
                 if not req.get("silent", False):
-                    self._glide_and_wait(x, y, dur, "AI • Kaydırılıyor")
+                    self._glide_and_wait(x, y, dur, t("scrolling"))
                     if self._interrupted():
                         return _interrupt_result()
                     self._run_on_gtk(lambda: self.overlay.trigger_scroll(dx, dy))
@@ -1062,7 +1060,7 @@ class BlueCursorDaemon:
                 paste = bool(req.get("paste", False))
                 if not req.get("silent", False):
                     self._run_on_gtk(lambda: (
-                        self.overlay.activate("AI • Yazılıyor"),
+                        self.overlay.activate(t("typing")),
                         self.overlay.trigger_type_pulse(),
                     ))
                 if paste:
@@ -1088,7 +1086,7 @@ class BlueCursorDaemon:
                     return refusal
                 if not req.get("silent", False):
                     self._run_on_gtk(lambda: (
-                        self.overlay.activate(f"AI • Tuş: {combo}"),
+                        self.overlay.activate(t("key", combo=combo)),
                         self.overlay.trigger_type_pulse(),
                     ))
                 return self.driver.key_combo(combo)
