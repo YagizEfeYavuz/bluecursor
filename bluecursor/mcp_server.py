@@ -136,7 +136,7 @@ TOOLS = [
     },
     {
         "name": "bluecursor_batch",
-        "description": "Execute a sequence of BlueCursor steps atomically inside one call.",
+        "description": "Run a sequence of BlueCursor steps (each {cmd, ...}) in one call. Stops at the first failed step; screenshot steps come back as images.",
         "inputSchema": {
             "type": "object",
             "required": ["steps"],
@@ -313,6 +313,10 @@ def _write_msg(msg: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
+def _image_content(path: Path) -> dict[str, Any]:
+    return {"type": "image", "data": base64.b64encode(path.read_bytes()).decode("ascii"), "mimeType": "image/png"}
+
+
 def _call_tool(
     client: BlueCursorClient,
     name: str,
@@ -404,11 +408,16 @@ def _call_tool(
         })
         ctx_content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
         if shot_path and res.get("ok") and Path(shot_path).exists():
-            b64 = base64.b64encode(Path(shot_path).read_bytes()).decode("ascii")
-            ctx_content.append({"type": "image", "data": b64, "mimeType": "image/png"})
+            ctx_content.append(_image_content(Path(shot_path)))
         return {"content": ctx_content, "isError": not res.get("ok", False)}
     elif name == "bluecursor_batch":
         res = _send({"cmd": "batch", **args}, timeout=60.0)
+        batch_content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
+        for step_res in res.get("results") or []:
+            shot = Path(str(step_res.get("image") or ""))
+            if shot.is_file():
+                batch_content.append(_image_content(shot))
+        return {"content": batch_content, "isError": not res.get("ok", False)}
     elif name == "bluecursor_screenshot":
         path = str(Path(args.get("path") or DEFAULT_SCREENSHOT_PATH).expanduser().resolve())
         res = _send({
@@ -423,8 +432,7 @@ def _call_tool(
         content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
         p = Path(path)
         if res.get("ok") and p.exists():
-            b64 = base64.b64encode(p.read_bytes()).decode("ascii")
-            content.append({"type": "image", "data": b64, "mimeType": "image/png"})
+            content.append(_image_content(p))
         return {"content": content, "isError": not res.get("ok", False)}
     else:
         return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}

@@ -86,6 +86,15 @@ def lock_hint(profile: str, label: str) -> str:
     return f"Kontrol {label}{_LOCATIVE.get(profile, chr(39) + 'da')} · Esc: geri al"
 
 
+# A batch step runs as whoever sent the batch.
+BATCH_INHERITED = ("profile", "label", "color", "space", "client_id")
+
+
+def _step_failed(res: dict[str, Any]) -> bool:
+    # "window" is None when launch never saw the app's window appear.
+    return not res.get("ok") or res.get("found") is False or ("window" in res and res["window"] is None)
+
+
 def _interrupt_result() -> dict[str, Any]:
     return {"ok": False, "error": INTERRUPT_ERROR, "interrupted": True}
 
@@ -512,7 +521,7 @@ class BlueCursorDaemon:
             try:
                 return self._dispatch_unlocked(req)
             finally:
-                if cmd == "batch" and req.get("auto_session"):
+                if cmd == "batch" and req.get("auto_session") and not self.overlay.state.active:
                     self._lease.release(caller, force=True)
 
     def _dispatch_unlocked(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -657,26 +666,46 @@ class BlueCursorDaemon:
                 steps = req.get("steps") or []
                 silent = bool(req.get("silent", False))
                 instant = bool(req.get("instant", False))
-                auto_session = bool(req.get("auto_session", False)) and not silent
+                # Only close a session this batch opened itself.
+                auto_session = (
+                    bool(req.get("auto_session", False)) and not silent and not self.overlay.state.active
+                )
+                failure: dict[str, Any] = {}
                 results: list[dict[str, Any]] = []
                 if auto_session:
                     results.append(self._dispatch_unlocked({"cmd": "start"}))
                 try:
-                    for item in steps:
-                        if "wait_ms" in item and "cmd" not in item:
-                            time.sleep(float(item["wait_ms"]) / 1000.0)
-                            results.append({"ok": True, "waited_ms": item["wait_ms"]})
-                        else:
-                            step = dict(item)
-                            if silent and "silent" not in step:
-                                step["silent"] = True
-                            if instant and "instant" not in step:
-                                step["instant"] = True
-                            results.append(self._dispatch_unlocked(step))
+                    for index, item in enumerate(steps):
+                        try:
+                            if "wait_ms" in item and "cmd" not in item:
+                                time.sleep(float(item["wait_ms"]) / 1000.0)
+                                res = {"ok": True, "waited_ms": item["wait_ms"]}
+                            else:
+                                step = dict(item)
+                                for key in BATCH_INHERITED:
+                                    if key in req:
+                                        step.setdefault(key, req[key])
+                                if silent:
+                                    step.setdefault("silent", True)
+                                if instant:
+                                    step.setdefault("instant", True)
+                                if step.get("cmd") == "screenshot" and not step.get("path"):
+                                    step["path"] = str(RUNTIME_DIR / f"batch-{index}.png")
+                                res = self._dispatch_unlocked(step)
+                        except Exception as exc:
+                            res = {"ok": False, "error": str(exc)}
+                        results.append(res)
+                        if _step_failed(res):
+                            failure = {
+                                "failed_step": index,
+                                "skipped": len(steps) - index - 1,
+                                "error": res.get("error") or f"step {index} failed",
+                            }
+                            break
                 finally:
                     if auto_session:
                         results.append(self._dispatch_unlocked({"cmd": "stop"}))
-                return {"ok": all(r.get("ok", False) for r in results), "results": results}
+                return {"ok": not failure, **failure, "results": results}
 
             if cmd == "status":
                 self.driver.refresh_geometry()
@@ -956,6 +985,7 @@ class BlueCursorDaemon:
                 return {
                     "ok": True,
                     "path": str(saved),
+                    "image": str(saved),
                     "region": list(region) if region else None,
                     "screen": [self.driver.screen_width, self.driver.screen_height],
                 }
