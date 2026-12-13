@@ -11,7 +11,7 @@ import socket
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import gi
 
@@ -273,12 +273,31 @@ class BlueCursorDaemon:
         self._permissions = AppPermissions()
         self._dialog = ApprovalDialog()
         self._awaiting_approval = False
+        self._esc_count = 0
+        self._cmd_epoch = threading.local()  # Esc presses seen when this command arrived
+        self._keys_lock = threading.RLock()  # an input call and Esc's key release take turns
         self._spaces: dict[str, ShotSpace] = {}  # per MCP client: its last screenshot
         self._stop_event = threading.Event()
         self._server_sock: socket.socket | None = None
 
     def _interrupted(self) -> bool:
-        return self._clock() < self._interrupted_until
+        if self._clock() < self._interrupted_until:
+            return True
+        # Esc cancels what was already under way, however long it goes on for.
+        return getattr(self._cmd_epoch, "value", self._esc_count) != self._esc_count
+
+    def _inject(self, send: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        """Send one input unless the user has taken control back."""
+        with self._keys_lock:
+            if self._interrupted():
+                return _interrupt_result()
+            return send()
+
+    def _key_state(self, name: str, pressed: bool) -> dict[str, Any]:
+        res = self.driver.key_state(name, pressed)
+        if res.get("ok"):
+            (self._held_keys.add if pressed else self._held_keys.discard)(name)
+        return res
 
     def _set_hint(self, text: str) -> None:
         self._run_on_gtk(lambda: self.overlay.set_lock_hint(text))
@@ -289,12 +308,13 @@ class BlueCursorDaemon:
         self._lock_shown = locked
 
     def _release_held_keys(self) -> None:
-        for key in list(self._held_keys):
-            try:
-                self.driver.key_state(key, False)
-            except Exception:
-                pass
-        self._held_keys.clear()
+        with self._keys_lock:
+            for key in list(self._held_keys):
+                try:
+                    self.driver.key_state(key, False)
+                except Exception:
+                    pass
+            self._held_keys.clear()
 
     def _end_session(self, restore_pointer: bool = True) -> None:
         self._release_held_keys()
@@ -323,6 +343,7 @@ class BlueCursorDaemon:
         if reason not in ("esc", "max"):
             return
         if reason == "esc":
+            self._esc_count += 1
             self._interrupted_until = self._clock() + INTERRUPT_BLOCK_SEC
         self._end_session(restore_pointer=False)
         holder = self._lease.holder()
@@ -332,9 +353,11 @@ class BlueCursorDaemon:
     def _tick_lock(self) -> bool:
         self._lock.tick()
         # Also catches drops nobody asked for: heartbeat, helper crash, backstop.
-        if self._lock_shown and not self._lock.held and self.overlay.state.active:
+        if self._lock_shown and not self._lock.held:
             self._lock_shown = False
-            self._set_hint(t("lock_paused"))
+            self._release_held_keys()
+            if self.overlay.state.active:
+                self._set_hint(t("lock_paused"))
         return True  # keep the GLib timer
 
     def _on_user_cursor(self, x: float, y: float) -> None:
@@ -441,7 +464,9 @@ class BlueCursorDaemon:
         self._injecting = True
         self._suppress_until = time.monotonic() + INJECT_SUPPRESS_SEC
         try:
-            res = self.driver.click(x, y, button_name=button, count=count, restore_to=restore_to)
+            res = self._inject(lambda: self.driver.click(
+                x, y, button_name=button, count=count, restore_to=restore_to
+            ))
             self._hovering = keep_pointer
         finally:
             self._suppress_until = time.monotonic() + INJECT_SUPPRESS_SEC
@@ -508,6 +533,7 @@ class BlueCursorDaemon:
 
     def handle_command(self, req: dict[str, Any]) -> dict[str, Any]:
         cmd = str(req.get("cmd", "")).lower()
+        self._cmd_epoch.value = self._esc_count
         if cmd == "shutdown":
             with self._action_lock:
                 return self._dispatch_unlocked(req)
@@ -739,9 +765,12 @@ class BlueCursorDaemon:
                 win_q = req.get("window")
                 region: tuple[int, int, int, int] | None = None
                 if win_q:
+                    if self._interrupted():
+                        return _interrupt_result()
                     win = self.kwin.focus_window(str(win_q))
-                    if not win.get("found"):
-                        return {"ok": False, "error": f"Window not found: {win_q}", "matches": []}
+                    if not win.get("found") or not win.get("ok", True):
+                        error = win.get("error") or f"Window not found: {win_q}"
+                        return {"ok": False, "error": error, "matches": []}
                     region = (int(win["x"]), int(win["y"]), int(win["w"]), int(win["h"]))
                 elif req.get("region"):
                     reg = req["region"]
@@ -1044,7 +1073,7 @@ class BlueCursorDaemon:
                 self._injecting = True
                 self._suppress_until = time.monotonic() + INJECT_SUPPRESS_SEC
                 try:
-                    res = self.driver.scroll(x, y, dx, dy, restore_to=restore_to)
+                    res = self._inject(lambda: self.driver.scroll(x, y, dx, dy, restore_to=restore_to))
                 finally:
                     self._suppress_until = time.monotonic() + INJECT_SUPPRESS_SEC
                     self._injecting = False
@@ -1064,13 +1093,12 @@ class BlueCursorDaemon:
                         self.overlay.trigger_type_pulse(),
                     ))
                 if paste:
-                    return self.driver.type_text(text, paste_mode=True)
+                    return self._inject(lambda: self.driver.type_text(text, paste_mode=True))
                 res: dict[str, Any] = {"ok": True}
                 typed = 0
                 for i in range(0, max(len(text), 1), TYPE_CHUNK):
-                    if self._interrupted():
-                        return _interrupt_result()
-                    res = self.driver.type_text(text[i : i + TYPE_CHUNK], paste_mode=False)
+                    chunk = text[i : i + TYPE_CHUNK]
+                    res = self._inject(lambda: self.driver.type_text(chunk, paste_mode=False))
                     if not res.get("ok"):
                         return res
                     typed += int(res.get("typed") or 0)
@@ -1089,7 +1117,7 @@ class BlueCursorDaemon:
                         self.overlay.activate(t("key", combo=combo)),
                         self.overlay.trigger_type_pulse(),
                     ))
-                return self.driver.key_combo(combo)
+                return self._inject(lambda: self.driver.key_combo(combo))
 
             if cmd in ("keydown", "keyup"):
                 self.driver.ensure_connected()
@@ -1103,10 +1131,7 @@ class BlueCursorDaemon:
                         self.overlay.activate(),
                         self.overlay.trigger_type_pulse(),
                     ))
-                res = self.driver.key_state(key_name, pressed)
-                if res.get("ok"):
-                    (self._held_keys.add if pressed else self._held_keys.discard)(key_name)
-                return res
+                return self._inject(lambda: self._key_state(key_name, pressed))
 
             if cmd == "screenshot":
                 out_path = Path(req.get("path") or DEFAULT_SCREENSHOT_PATH)
@@ -1116,6 +1141,8 @@ class BlueCursorDaemon:
                 region: tuple[int, int, int, int] | None = None
                 win_q = req.get("window")
                 if win_q:
+                    if self._interrupted():
+                        return _interrupt_result()
                     win = self.kwin.focus_window(str(win_q))
                     if win.get("found"):
                         region = (int(win["x"]), int(win["y"]), int(win["w"]), int(win["h"]))

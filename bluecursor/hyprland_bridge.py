@@ -341,18 +341,17 @@ class HyprlandBridge:
             return {"ok": False, "found": False}
 
         addr = str(match.get("address") or "")
+        focused = True
         if addr:
-            try:
-                hypr_ipc(f"dispatch focuswindow address:{addr}", timeout=1.0)
+            focused = self._dispatch_focus(addr)
+            if focused:
                 time.sleep(0.03)
                 # Refresh geometry in case focusing switched workspace or tiled layout
-                refreshed = next((w for w in self.list_windows() if w.get("address") == addr), match)
-                match = refreshed
-            except Exception:
-                pass
+                match = next((w for w in self.list_windows() if w.get("address") == addr), match)
 
         return {
-            "ok": True,
+            "ok": focused,
+            **({} if focused else {"error": f"could not focus the window: {match['cls']}"}),
             "found": True,
             "caption": match["caption"],
             "cls": match["cls"],
@@ -364,6 +363,19 @@ class HyprlandBridge:
             "cy": match["cy"],
             "address": addr,
         }
+
+    def _dispatch_focus(self, addr: str) -> bool:
+        """Lua configs take hl.dsp calls, classic ones the dispatcher name."""
+        for dispatch in (
+            f"dispatch focuswindow address:{addr}",
+            f'dispatch hl.dsp.focus({{ window = "address:{addr}" }})',
+        ):
+            try:
+                if hypr_ipc(dispatch, timeout=1.0).strip() == "ok":
+                    return True
+            except Exception:
+                continue
+        return False
 
     def resolve_window_point(
         self,
@@ -393,6 +405,8 @@ class HyprlandBridge:
 
         if not win.get("found"):
             raise RuntimeError(f"Window not found for query: {window_query}")
+        if not win.get("ok", True):
+            raise RuntimeError(win["error"])
         wx = float(win["x"])
         wy = float(win["y"])
         ww = max(1.0, float(win["w"]))

@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import os
 from pathlib import Path
+from typing import MutableMapping
 
 
 @dataclass(frozen=True)
@@ -145,6 +146,27 @@ def resolve_runtime_dir() -> Path:
         except OSError:
             pass
     return Path(f"/tmp/bluecursor-{os.getuid()}")
+
+
+def ensure_session_env(env: MutableMapping[str, str]) -> None:
+    """Fill in the desktop variables that some MCP clients (Codex) do not pass on."""
+    runtime = Path(env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    if not runtime.is_dir():
+        return
+    env.setdefault("XDG_RUNTIME_DIR", str(runtime))
+    if not env.get("WAYLAND_DISPLAY"):
+        names = sorted(p.name for p in runtime.glob("wayland-*") if p.is_socket())
+        # Hyprland writes the name of its socket on the second line of its lock file.
+        for lock in runtime.glob("hypr/*/hyprland.lock"):
+            lines = lock.read_text(errors="ignore").split()
+            if len(lines) > 1 and lines[1] in names:
+                names = [lines[1]]
+                break
+        if names:
+            env["WAYLAND_DISPLAY"] = names[0]
+    bus = runtime / "bus"
+    if not env.get("DBUS_SESSION_BUS_ADDRESS") and bus.is_socket():
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
 
 
 RUNTIME_DIR = resolve_runtime_dir()

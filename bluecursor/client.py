@@ -14,7 +14,14 @@ from pathlib import Path
 from typing import Any
 
 from .atlas import build_full_atlas, get_atlas_path, load_or_build_atlas, merge_window_landmarks, query_atlas, save_atlas
-from .config import DEFAULT_SCREENSHOT_PATH, PID_PATH, PROJECT_ROOT, RUNTIME_DIR, SOCKET_PATH
+from .config import (
+    DEFAULT_SCREENSHOT_PATH,
+    PID_PATH,
+    PROJECT_ROOT,
+    RUNTIME_DIR,
+    SOCKET_PATH,
+    ensure_session_env,
+)
 
 
 def detect_caller_profile() -> str:
@@ -67,6 +74,7 @@ class BlueCursorClient:
         RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
         log_path = RUNTIME_DIR / "bluecursor-daemon.log"
         env = os.environ.copy()
+        ensure_session_env(env)
         env["PYTHONPATH"] = f"{PROJECT_ROOT}:{env.get('PYTHONPATH', '')}".rstrip(":")
         with open(log_path, "ab") as log_file:
             subprocess.Popen(

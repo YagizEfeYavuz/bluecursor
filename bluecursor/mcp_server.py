@@ -430,7 +430,7 @@ def _call_tool(
             ctx_content.append(_image_content(Path(shot_path)))
         return {"content": ctx_content, "isError": not res.get("ok", False)}
     elif name == "bluecursor_batch":
-        res = _send({"cmd": "batch", **args}, timeout=180.0)
+        res = _send({"cmd": "batch", "auto_session": True, **args}, timeout=180.0)
         batch_content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
         for step_res in res.get("results") or []:
             shot = Path(str(step_res.get("image") or ""))
