@@ -299,12 +299,29 @@ class TestBlueCursorUnit(unittest.TestCase):
         resp = json.loads(proc.stdout.strip().splitlines()[0])
         self.assertEqual(resp["result"]["serverInfo"]["name"], "bluecursor")
 
+    def test_no_built_in_desktop_layout(self) -> None:
+        # Panel and icon positions belong to one machine; they come from the user's own file.
+        for content in (None, "not json", '{"x": 1}'):
+            with tempfile.TemporaryDirectory() as td:
+                panels = Path(td) / "panels.json"
+                if content is not None:
+                    panels.write_text(content)
+                env = {"BLUECURSOR_BACKEND": "kwin", "BLUECURSOR_PANELS_PATH": str(panels)}
+                with mock.patch.dict(os.environ, env, clear=False):
+                    atlas = build_full_atlas()
+            self.assertEqual(atlas["panels"], [], content)
+            self.assertNotIn("bottom_dock_rect", atlas["system"])
+
     def test_pc_atlas_build_persist_and_query(self) -> None:
-        with mock.patch.dict(os.environ, {"BLUECURSOR_BACKEND": "kwin"}, clear=False):
-            atlas = build_full_atlas(screen=(1366, 768), layout="Turkish")
+        with tempfile.TemporaryDirectory() as td:
+            panels = Path(td) / "panels.json"
+            panels.write_text('[{"kind": "panel", "app": "plasmashell", "target": "my_clock", "x": 1, "y": 2}]')
+            env = {"BLUECURSOR_BACKEND": "kwin", "BLUECURSOR_PANELS_PATH": str(panels)}
+            with mock.patch.dict(os.environ, env, clear=False):
+                atlas = build_full_atlas(screen=(1366, 768), layout="Turkish")
         self.assertGreater(len(atlas["shortcuts"]), 10)
         self.assertGreater(len(atlas["apps"]), 10)
-        self.assertGreater(len(atlas["panels"]), 10)
+        self.assertEqual([p["target"] for p in atlas["panels"]], ["my_clock"])
         self.assertGreater(len(atlas["ui_landmarks"]), 10)
 
         added = merge_window_landmarks(
@@ -385,7 +402,7 @@ class TestBlueCursorUnit(unittest.TestCase):
         ]
         with (
             mock.patch("bluecursor.context.read_wayland_selection", side_effect=["highlighted text", "copied text"]),
-            mock.patch("bluecursor.context.lookup_window_process", return_value={"pid": 1234, "comm": "firefox", "cwd": "/home/yagiz"}),
+            mock.patch("bluecursor.context.lookup_window_process", return_value={"pid": 1234, "comm": "firefox", "cwd": "/home/user"}),
             mock.patch("bluecursor.context.find_ui_elements", return_value={"ok": True, "elements": [{"name": "Reload", "role": "button", "x": 94, "y": 26}]}),
             mock.patch("bluecursor.context.capture_screen_image", return_value=Image.new("RGB", (200, 100))),
             mock.patch("bluecursor.context.find_text_targets", return_value={"matches": [{"text": "Google", "x": 350.0, "y": 26.0}]}),

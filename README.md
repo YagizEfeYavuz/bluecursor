@@ -91,6 +91,14 @@ bluecursor stop                     # hide and unlock
 
 `bluecursor --help` lists the rest.
 
+## Your own panel positions (KDE, optional)
+
+Plasma does not report where panel buttons and desktop icons are. To let agents know, list them in `~/.config/bluecursor/panels.json`, then run `bluecursor memorize`:
+
+```json
+[{"kind": "panel", "app": "plasmashell", "target": "clock", "label": "Clock", "x": 918, "y": 748}]
+```
+
 ## Development
 
 ```bash

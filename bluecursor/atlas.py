@@ -147,9 +147,19 @@ def scan_plasma_config(
     }
 
 
-def _verified_panel_and_desktop_targets() -> list[dict[str, Any]]:
-    """Panel and icon targets (none built in)."""
-    return []
+def load_user_panels() -> list[dict[str, Any]]:
+    """KDE panel / desktop icon targets the user listed for their own screen.
+
+    Plasma does not expose their pixel positions, so they come from
+    ~/.config/bluecursor/panels.json (a list of {kind, app, target, label, x, y}).
+    """
+    env = os.environ.get("BLUECURSOR_PANELS_PATH", "").strip()
+    src = Path(env).expanduser() if env else DEFAULT_ATLAS_PATH.with_name("panels.json")
+    try:
+        data = json.loads(src.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [e for e in data if isinstance(e, dict)] if isinstance(data, list) else []
 
 
 def _builtin_app_shortcuts_and_landmarks() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -311,7 +321,7 @@ def build_full_atlas(
         system_extra: dict[str, Any] = {"compositor": "hyprland"}
     else:
         global_shortcuts = parse_kde_global_shortcuts()
-        panels = _verified_panel_and_desktop_targets()
+        panels = load_user_panels()
         system_extra = {
             "compositor": "kwin",
             "plasma": scan_plasma_config(),
