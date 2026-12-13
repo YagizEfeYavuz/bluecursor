@@ -114,6 +114,7 @@ class OverlayState:
     visible_for_screenshot: bool = True
     show_badge: bool = False
     status_text: str = "Antigravity"
+    lock_hint: str = ""
     theme: AITheme = field(default_factory=lambda: AI_PROFILES["antigravity"])
 
     # Border fade animation
@@ -216,6 +217,8 @@ class MonitorOverlayWindow(Gtk.Window):
         self._draw_blue_frame(cr, w, h, alpha, now)
         if st.show_badge and st.status_text:
             self._draw_corner_badge(cr, w, st, alpha)
+        if st.lock_hint:
+            self._draw_lock_hint(cr, w, st, alpha)
 
         # Translate global coordinates to this monitor's local coordinate space
         mx = float(self._geo.x)
@@ -579,6 +582,31 @@ class MonitorOverlayWindow(Gtk.Window):
         cr.restore()
 
 
+    def _draw_lock_hint(self, cr: cairo.Context, w: float, st: OverlayState, alpha: float) -> None:
+        """Top-centre pill saying who holds the input and how to take it back."""
+        th = st.theme
+        cr.save()
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(13.0)
+        ext = cr.text_extents(st.lock_hint)
+        bw, bh = ext.width + 32.0, 28.0
+        bx, by = (w - bw) / 2.0, 10.0
+        r = bh / 2.0
+        cr.new_sub_path()
+        cr.arc(bx + bw - r, by + r, r, -math.pi / 2, math.pi / 2)
+        cr.arc(bx + r, by + r, r, math.pi / 2, 3 * math.pi / 2)
+        cr.close_path()
+        cr.set_source_rgba(*th.pill_bg_rgb, 0.92 * alpha)
+        cr.fill_preserve()
+        cr.set_line_width(1.4)
+        cr.set_source_rgba(*th.primary_rgb, 0.95 * alpha)
+        cr.stroke()
+        cr.set_source_rgba(0.97, 0.98, 1.0, alpha)
+        cr.move_to(bx + 16.0 - ext.x_bearing, by + bh / 2.0 - (ext.y_bearing + ext.height / 2.0))
+        cr.show_text(st.lock_hint)
+        cr.restore()
+
+
 class OverlayManager:
     """Controls all monitor overlay windows and 60fps animation updates."""
 
@@ -665,6 +693,7 @@ class OverlayManager:
         now = time.monotonic()
         self.state.active = False
         self.state.dragging = False
+        self.state.lock_hint = ""
         self.state.fade_start_alpha = self.state.alpha
         self.state.fade_target_alpha = 0.0
         self.state.fade_start_ts = now
@@ -674,6 +703,10 @@ class OverlayManager:
 
     def set_status(self, text: str) -> None:
         self.state.status_text = text
+        self._queue_draw_all()
+
+    def set_lock_hint(self, text: str) -> None:
+        self.state.lock_hint = text
         self._queue_draw_all()
 
     def set_badge_visible(self, visible: bool) -> None:

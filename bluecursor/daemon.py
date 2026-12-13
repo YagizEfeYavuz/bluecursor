@@ -33,6 +33,7 @@ from .config import (
 from .context import collect_context
 from .hyprland_bridge import HyprlandBridge
 from .input_driver import InputDriver
+from .input_lock import InputLock, default_spawn
 from .kwin_bridge import KWinBridge, capture_screen_image, capture_screenshot
 from .locator import find_text_targets, find_ui_elements, launch_application
 from .overlay import OverlayManager
@@ -66,6 +67,27 @@ READONLY_CMDS = frozenset({
     "find_text",
     "ui_tree",
 })
+
+
+# Commands that drive the screen: they take the input lock first.
+LOCKING_CMDS = frozenset({
+    "start", "move", "hover", "click", "double_click", "right_click", "middle_click",
+    "drag", "scroll", "type", "key", "keydown", "keyup", "click_text", "click_ui",
+})
+# Still answered after the user pressed Esc.
+ALLOWED_WHEN_INTERRUPTED = READONLY_CMDS | {"stop", "unlock", "shutdown"}
+INTERRUPT_BLOCK_SEC = 30.0
+INTERRUPT_ERROR = "kullanıcı kontrolü geri aldı, ona sormadan devam etme"
+TYPE_CHUNK = 32  # so an Esc can stop a long text part-way
+_LOCATIVE = {"claude": "'da", "codex": "'te", "antigravity": "'de"}
+
+
+def lock_hint(profile: str, label: str) -> str:
+    return f"Kontrol {label}{_LOCATIVE.get(profile, chr(39) + 'da')} · Esc: geri al"
+
+
+def _interrupt_result() -> dict[str, Any]:
+    return {"ok": False, "error": INTERRUPT_ERROR, "interrupted": True}
 
 
 class MultiAILease:
@@ -215,8 +237,64 @@ class BlueCursorDaemon:
         self._user_moved_since_hover = False
         self._action_lock = threading.Lock()
         self._lease = MultiAILease()
+        self._clock = time.monotonic
+        self._lock = InputLock(default_spawn, self._on_lock_released)
+        self._interrupted_until = 0.0
+        self._held_keys: set[str] = set()
         self._stop_event = threading.Event()
         self._server_sock: socket.socket | None = None
+
+    def _interrupted(self) -> bool:
+        return self._clock() < self._interrupted_until
+
+    def _set_hint(self, text: str) -> None:
+        self._run_on_gtk(lambda: self.overlay.set_lock_hint(text))
+
+    def _release_held_keys(self) -> None:
+        for key in list(self._held_keys):
+            try:
+                self.driver.key_state(key, False)
+            except Exception:
+                pass
+        self._held_keys.clear()
+
+    def _end_session(self, restore_pointer: bool = True) -> None:
+        self._release_held_keys()
+        if (
+            restore_pointer
+            and self._hovering
+            and self._pre_hover_cursor is not None
+            and not self._user_moved_since_hover
+        ):
+            self._injecting = True
+            self._suppress_until = time.monotonic() + INJECT_SUPPRESS_SEC
+            try:
+                self.driver.move_abs(*self._pre_hover_cursor)
+            finally:
+                self._suppress_until = time.monotonic() + INJECT_SUPPRESS_SEC
+                self._injecting = False
+        self._hovering = False
+        self._pre_hover_cursor = None
+        self._lock.release()
+        self._run_on_gtk(self.overlay.deactivate)
+
+    def _on_lock_released(self, reason: str) -> None:
+        """The grab helper let go on its own (called from its reader thread)."""
+        if reason not in ("esc", "max"):
+            return
+        if reason == "esc":
+            self._interrupted_until = self._clock() + INTERRUPT_BLOCK_SEC
+        self._end_session(restore_pointer=False)
+        holder = self._lease.holder()
+        if holder is not None:
+            self._lease.release(holder, force=True)
+
+    def _tick_lock(self) -> bool:
+        held = self._lock.held
+        self._lock.tick()
+        if held and not self._lock.held and self.overlay.state.active:
+            self._set_hint("Kontrol geçici olarak sende")
+        return True  # keep the GLib timer
 
     def _on_user_cursor(self, x: float, y: float) -> None:
         now = time.monotonic()
@@ -305,9 +383,13 @@ class BlueCursorDaemon:
             ("middle", 1): "AI • Orta Tık",
         }.get((button, count), "AI • Tıklanıyor")
 
+        if self._interrupted():
+            return _interrupt_result()
         if not silent:
             eff_dur = 0 if instant else dur
             self._glide_and_wait(x, y, eff_dur, label)
+            if self._interrupted():
+                return _interrupt_result()
             self._run_on_gtk(lambda: self.overlay.trigger_click(x, y, style=button, double=(count > 1)))
 
         restore_to = None if keep_pointer else self._fresh_user_cursor()
@@ -383,6 +465,9 @@ class BlueCursorDaemon:
             with self._action_lock:
                 return self._dispatch_unlocked(req)
 
+        if cmd not in ALLOWED_WHEN_INTERRUPTED and self._interrupted():
+            return _interrupt_result()
+
         caller, caller_label = self._caller_identity(req)
         force = bool(req.get("force", False))
         wait_ms = int(req.get("wait_lock_ms", 5000))
@@ -431,6 +516,23 @@ class BlueCursorDaemon:
                     self._lease.release(caller, force=True)
 
     def _dispatch_unlocked(self, req: dict[str, Any]) -> dict[str, Any]:
+        cmd = str(req.get("cmd", "")).lower()
+        if cmd not in ALLOWED_WHEN_INTERRUPTED and self._interrupted():
+            return _interrupt_result()
+        locked = False
+        if cmd in LOCKING_CMDS:
+            locked = self._lock.acquire()
+            th = self.overlay.state.theme
+            self._set_hint(lock_hint(th.name, th.label) if locked else "Girdi kilitlenemedi")
+        with self._lock.busy():
+            res = self._run_cmd(req)
+        if cmd in LOCKING_CMDS:
+            if self._interrupted():
+                return _interrupt_result()
+            res["input_locked"] = locked
+        return res
+
+    def _run_cmd(self, req: dict[str, Any]) -> dict[str, Any]:
         cmd = str(req.get("cmd", "")).lower()
         if True:
             if cmd == "ping":
@@ -637,17 +739,7 @@ class BlueCursorDaemon:
                 }
 
             if cmd == "stop":
-                if self._hovering and self._pre_hover_cursor is not None and not self._user_moved_since_hover:
-                    self._injecting = True
-                    self._suppress_until = time.monotonic() + INJECT_SUPPRESS_SEC
-                    try:
-                        self.driver.move_abs(*self._pre_hover_cursor)
-                    finally:
-                        self._suppress_until = time.monotonic() + INJECT_SUPPRESS_SEC
-                        self._injecting = False
-                self._hovering = False
-                self._pre_hover_cursor = None
-                self._run_on_gtk(self.overlay.deactivate)
+                self._end_session()
                 return {"ok": True, "active": False}
 
             if cmd == "set_badge":
@@ -671,6 +763,8 @@ class BlueCursorDaemon:
                 x, y = self._resolve_target_xy(req)
                 dur = 0 if req.get("instant") else req.get("duration_ms")
                 self._glide_and_wait(x, y, dur, "AI • Üzerine Geliniyor")
+                if self._interrupted():
+                    return _interrupt_result()
                 cur_user = self._fresh_user_cursor()
                 if not self._hovering and cur_user is not None:
                     self._pre_hover_cursor = cur_user
@@ -715,6 +809,8 @@ class BlueCursorDaemon:
                 keep_pointer = bool(req.get("keep_pointer", False))
 
                 self._glide_and_wait(x1, y1, req.get("move_duration_ms"), "AI • Sürükleniyor")
+                if self._interrupted():
+                    return _interrupt_result()
                 restore_to = None if keep_pointer else self._fresh_user_cursor()
 
                 self._injecting = True
@@ -727,17 +823,23 @@ class BlueCursorDaemon:
 
                     steps = max(10, min(40, dur // 15))
                     step_sleep = (dur / 1000.0) / steps
-                    for i in range(1, steps + 1):
-                        t = i / float(steps)
-                        e = 4 * t * t * t if t < 0.5 else 1 - ((-2 * t + 2) ** 3) / 2
-                        ix = x1 + (x2 - x1) * e
-                        iy = y1 + (y2 - y1) * e
-                        self.driver.move_abs(ix, iy)
-                        self._run_on_gtk(lambda px=ix, py=iy: self.overlay.glide_to(px, py, 0))
-                        time.sleep(step_sleep)
-
-                    time.sleep(0.015)
-                    self.driver.button("left", False)
+                    try:
+                        for i in range(1, steps + 1):
+                            if self._interrupted():
+                                break
+                            t = i / float(steps)
+                            e = 4 * t * t * t if t < 0.5 else 1 - ((-2 * t + 2) ** 3) / 2
+                            ix = x1 + (x2 - x1) * e
+                            iy = y1 + (y2 - y1) * e
+                            self.driver.move_abs(ix, iy)
+                            if not self._interrupted():
+                                self._run_on_gtk(lambda px=ix, py=iy: self.overlay.glide_to(px, py, 0))
+                            time.sleep(step_sleep)
+                        time.sleep(0.015)
+                    finally:
+                        self.driver.button("left", False)
+                    if self._interrupted():
+                        return _interrupt_result()
                     self._run_on_gtk(lambda: (
                         self.overlay.set_dragging(False),
                         self.overlay.trigger_click(x2, y2, style="left"),
@@ -759,6 +861,8 @@ class BlueCursorDaemon:
                 dur = 0 if req.get("instant") else req.get("duration_ms")
                 if not req.get("silent", False):
                     self._glide_and_wait(x, y, dur, "AI • Kaydırılıyor")
+                    if self._interrupted():
+                        return _interrupt_result()
                     self._run_on_gtk(lambda: self.overlay.trigger_scroll(dx, dy))
 
                 restore_to = None if keep_pointer else self._fresh_user_cursor()
@@ -781,7 +885,20 @@ class BlueCursorDaemon:
                         self.overlay.activate("AI • Yazılıyor"),
                         self.overlay.trigger_type_pulse(),
                     ))
-                return self.driver.type_text(text, paste_mode=paste)
+                if paste:
+                    return self.driver.type_text(text, paste_mode=True)
+                res: dict[str, Any] = {"ok": True}
+                typed = 0
+                for i in range(0, max(len(text), 1), TYPE_CHUNK):
+                    if self._interrupted():
+                        return _interrupt_result()
+                    res = self.driver.type_text(text[i : i + TYPE_CHUNK], paste_mode=False)
+                    if not res.get("ok"):
+                        return res
+                    typed += int(res.get("typed") or 0)
+                if "typed" in res:
+                    res["typed"] = typed
+                return res
 
             if cmd == "key":
                 self.driver.ensure_connected()
@@ -802,7 +919,10 @@ class BlueCursorDaemon:
                         self.overlay.activate(),
                         self.overlay.trigger_type_pulse(),
                     ))
-                return self.driver.key_state(key_name, pressed)
+                res = self.driver.key_state(key_name, pressed)
+                if res.get("ok"):
+                    (self._held_keys.add if pressed else self._held_keys.discard)(key_name)
+                return res
 
             if cmd == "screenshot":
                 out_path = Path(req.get("path") or DEFAULT_SCREENSHOT_PATH)
@@ -896,6 +1016,7 @@ class BlueCursorDaemon:
 
         srv_thread = threading.Thread(target=self._serve_socket, daemon=True)
         srv_thread.start()
+        GLib.timeout_add(500, self._tick_lock)
         Gtk.main()
 
     def shutdown(self) -> bool:
@@ -905,6 +1026,8 @@ class BlueCursorDaemon:
                 self._server_sock.close()
             except OSError:
                 pass
+        self._release_held_keys()
+        self._lock.release()
         self.driver.close()
         self.kwin.close()
         for p in (SOCKET_PATH, PID_PATH):
