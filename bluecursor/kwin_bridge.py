@@ -485,6 +485,7 @@ def capture_screenshot(
     grid: bool = False,
     region: tuple[int, int, int, int] | None = None,
     scale_out: float = 1.0,
+    grid_local: bool = False,
 ) -> Path:
     """Capture desktop/region screenshot fast via ScreenShot2 and optionally overlay desktop grid."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -495,7 +496,9 @@ def capture_screenshot(
         new_w = max(1, round(im.width * scale_out))
         new_h = max(1, round(im.height * scale_out))
         im = im.resize((new_w, new_h), Image.Resampling.BILINEAR)
-    if grid:
+    if grid and grid_local:
+        im = draw_coordinate_grid(im)  # labels are this image's own pixels
+    elif grid:
         im = draw_coordinate_grid(im, offset_x=offset_x, offset_y=offset_y, scale_out=scale_out or 1.0)
     if output_path.suffix.lower() in (".jpg", ".jpeg"):
         im.save(output_path, format="JPEG", quality=88)

@@ -113,6 +113,7 @@ def collect_context(
     lock_state: dict[str, Any] | None = None,
     max_ocr_lines: int = 40,
     max_ui_elements: int = 40,
+    grid_local: bool = False,
 ) -> dict[str, Any]:
     """Collect read-only snapshot of active window, selection, UI tree, OCR lines, and atlas hints."""
     windows = kwin.list_windows()
@@ -161,7 +162,7 @@ def collect_context(
     saved_shot = None
     if screenshot_path:
         reg = (int(active["x"]), int(active["y"]), int(active["w"]), int(active["h"])) if active else None
-        saved_shot = str(capture_screenshot(Path(screenshot_path).expanduser().resolve(), grid=True, region=reg))
+        saved_shot = str(capture_screenshot(Path(screenshot_path).expanduser().resolve(), grid=True, region=reg, grid_local=grid_local))
 
     atlas_hints: list[dict[str, Any]] = []
     if active_cls:

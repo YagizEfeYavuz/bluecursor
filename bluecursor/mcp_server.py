@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -149,7 +150,7 @@ TOOLS = [
     },
     {
         "name": "bluecursor_screenshot",
-        "description": "Capture fast compositor screenshot PNG (KWin ScreenShot2 or Hyprland grim; full, --window, or --region) with optional 50/100px grid.",
+        "description": "Capture a screenshot PNG (full, window, or region). Its pixels become the coordinate space: click, drag, scroll and every returned x/y use them directly, with no offset or scale math.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -160,6 +161,15 @@ TOOLS = [
                 "region": {"type": "string", "description": "Crop 'x,y,w,h'"},
                 "scale": {"type": "number", "default": 1.0},
             },
+        },
+    },
+    {
+        "name": "bluecursor_zoom",
+        "description": "Show a region of the screen magnified, to read small text. Does not change the coordinate space: keep clicking with your last screenshot's pixels.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["region"],
+            "properties": {"region": {"type": "string", "description": "'x,y,w,h' in last-screenshot pixels"}},
         },
     },
     {
@@ -177,7 +187,7 @@ TOOLS = [
     },
     {
         "name": "bluecursor_click",
-        "description": "Glide blue 2nd cursor to (x, y) (or window-relative), click, and restore the user's OS cursor.",
+        "description": "Glide blue 2nd cursor to (x, y), click, and restore the user's OS cursor. x,y are pixels of the last screenshot you received (desktop pixels before any screenshot); with `window` they are relative to that window.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -327,6 +337,9 @@ def _call_tool(
 ) -> dict[str, Any]:
     def _send(payload: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
         body = dict(payload)
+        # Coordinates from and to this server are pixels of the last screenshot it showed.
+        body.setdefault("space", "screenshot")
+        body.setdefault("client_id", os.getpid())
         body.setdefault("profile", default_profile)
         if default_label is not None:
             body.setdefault("label", default_label)
@@ -381,6 +394,11 @@ def _call_tool(
             app=args.get("app"),
             limit=int(args.get("limit") or 15),
         )
+        if matches:
+            try:  # memory is local; it must still answer when the daemon is down
+                matches = _send({"cmd": "localize", "obj": matches}).get("obj", matches)
+            except (RuntimeError, OSError):
+                pass
         res = {
             "ok": True,
             "atlas_path": str(get_atlas_path()),
@@ -418,6 +436,12 @@ def _call_tool(
             if shot.is_file():
                 batch_content.append(_image_content(shot))
         return {"content": batch_content, "isError": not res.get("ok", False)}
+    elif name == "bluecursor_zoom":
+        res = _send({"cmd": "zoom", "region": args.get("region")})
+        zoom_content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
+        if res.get("ok") and Path(str(res.get("image"))).is_file():
+            zoom_content.append(_image_content(Path(res["image"])))
+        return {"content": zoom_content, "isError": not res.get("ok", False)}
     elif name == "bluecursor_screenshot":
         path = str(Path(args.get("path") or DEFAULT_SCREENSHOT_PATH).expanduser().resolve())
         res = _send({

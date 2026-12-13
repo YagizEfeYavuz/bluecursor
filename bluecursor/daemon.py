@@ -31,6 +31,7 @@ from .config import (
     resolve_ai_theme,
 )
 from .context import collect_context
+from .coords import ShotSpace, localize
 from .hyprland_bridge import HyprlandBridge
 from .input_driver import InputDriver
 from .input_lock import InputLock, default_spawn
@@ -66,6 +67,8 @@ READONLY_CMDS = frozenset({
     "screenshot",
     "find_text",
     "ui_tree",
+    "zoom",
+    "localize",
 })
 
 
@@ -250,6 +253,7 @@ class BlueCursorDaemon:
         self._lock = InputLock(default_spawn, self._on_lock_released)
         self._interrupted_until = 0.0
         self._held_keys: set[str] = set()
+        self._spaces: dict[str, ShotSpace] = {}  # per MCP client: its last screenshot
         self._stop_event = threading.Event()
         self._server_sock: socket.socket | None = None
 
@@ -533,13 +537,45 @@ class BlueCursorDaemon:
             locked = self._lock.acquire()
             th = self.overlay.state.theme
             self._set_hint(lock_hint(th.name, th.label) if locked else "Girdi kilitlenemedi")
+        # A batch converts step by step, not as a whole.
+        key = None
+        if req.get("space") == "screenshot" and cmd != "batch":
+            key = str(req.get("client_id") or self._caller_identity(req)[0])
+            req = self._to_desktop(cmd, req, self._spaces.get(key, ShotSpace()))
         with self._lock.busy():
             res = self._run_cmd(req)
+        if key is not None:
+            res = self._to_caller(cmd, req, key, res)
         if cmd in LOCKING_CMDS:
             if self._interrupted():
                 return _interrupt_result()
             res["input_locked"] = locked
         return res
+
+    def _to_desktop(self, cmd: str, req: dict[str, Any], space: ShotSpace) -> dict[str, Any]:
+        out = dict(req)
+        if out.get("region") and not out.get("window"):
+            out["region"] = space.region_to_desktop(out["region"])
+        pairs = [("x1", "y1"), ("x2", "y2")] if cmd == "drag" else [("x", "y")]
+        for kx, ky in pairs:
+            # With `window`, x/y are relative to that window and stay as given.
+            if not out.get("window") and out.get(kx) is not None and out.get(ky) is not None:
+                out[kx], out[ky] = space.to_desktop(out[kx], out[ky])
+        return out
+
+    def _to_caller(self, cmd: str, req: dict[str, Any], key: str, res: dict[str, Any]) -> dict[str, Any]:
+        """Move the caller to a new screenshot's space and express results in it."""
+        desktop = (self.driver.screen_origin_x, self.driver.screen_origin_y)
+        if cmd == "screenshot" and res.get("ok"):
+            region = res.pop("region", None)
+            origin = (region[0], region[1]) if region else desktop
+            self._spaces[key] = ShotSpace(*origin, float(req.get("scale") or 1.0))
+        elif cmd == "context" and res.get("screenshot_path"):
+            win = res.get("active_window")
+            self._spaces[key] = ShotSpace(*((win["x"], win["y"]) if win else desktop))
+        if cmd == "localize":
+            return {**res, "obj": localize(res.get("obj"), self._spaces.get(key, ShotSpace()))}
+        return localize(res, self._spaces.get(key, ShotSpace()))
 
     def _run_cmd(self, req: dict[str, Any]) -> dict[str, Any]:
         cmd = str(req.get("cmd", "")).lower()
@@ -741,6 +777,7 @@ class BlueCursorDaemon:
                         screenshot_path=str(shot_path) if shot_path else None,
                         clean_screenshot=clean,
                         lock_state=self._lease.status(),
+                        grid_local=req.get("space") == "screenshot",
                     )
                 finally:
                     if hid:
@@ -978,7 +1015,13 @@ class BlueCursorDaemon:
                     hid = True
                     time.sleep(0.045)
                 try:
-                    saved = capture_screenshot(out_path, grid=grid, region=region, scale_out=scale_out)
+                    saved = capture_screenshot(
+                        out_path,
+                        grid=grid,
+                        region=region,
+                        scale_out=scale_out,
+                        grid_local=req.get("space") == "screenshot",
+                    )
                 finally:
                     if hid:
                         self._run_on_gtk(lambda: self.overlay.set_screenshot_hidden(False))
@@ -989,6 +1032,18 @@ class BlueCursorDaemon:
                     "region": list(region) if region else None,
                     "screen": [self.driver.screen_width, self.driver.screen_height],
                 }
+
+            if cmd == "localize":
+                return {"ok": True, "obj": req.get("obj")}
+
+            if cmd == "zoom":
+                if not req.get("region"):
+                    return {"ok": False, "error": "zoom requires region 'x,y,w,h'"}
+                reg = ShotSpace().region_to_desktop(req["region"])
+                zoom = max(1.0, min(4.0, 1280 / max(1, reg[2])))
+                out_path = Path(req.get("path") or RUNTIME_DIR / "zoom.png")
+                saved = capture_screenshot(out_path, grid=False, region=reg, scale_out=zoom)
+                return {"ok": True, "path": str(saved), "image": str(saved)}
 
             if cmd == "shutdown":
                 GLib.idle_add(self.shutdown)
