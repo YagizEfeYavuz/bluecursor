@@ -27,7 +27,7 @@ class TestPackage(unittest.TestCase):
             capture_output=True, text=True, timeout=10, check=True,
         ).stdout
         served = json.loads(out.splitlines()[0])["result"]["serverInfo"]["version"]
-        self.assertEqual({manifest()["version"], __version__, served}, {"1.0.0"})
+        self.assertEqual({__version__, served}, {manifest()["version"]})
 
     def test_linux_only_and_every_command_is_executable(self):
         pkg = manifest()
