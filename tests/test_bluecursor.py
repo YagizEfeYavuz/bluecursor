@@ -317,10 +317,12 @@ class TestBlueCursorUnit(unittest.TestCase):
             panels = Path(td) / "panels.json"
             panels.write_text('[{"kind": "panel", "app": "plasmashell", "target": "my_clock", "x": 1, "y": 2}]')
             env = {"BLUECURSOR_BACKEND": "kwin", "BLUECURSOR_PANELS_PATH": str(panels)}
-            with mock.patch.dict(os.environ, env, clear=False):
+            installed = [{"kind": "app", "desktop_id": "org.example.App", "name": "Example"}]
+            with mock.patch.dict(os.environ, env, clear=False), \
+                    mock.patch("bluecursor.atlas.scan_desktop_apps", return_value=installed):
                 atlas = build_full_atlas(screen=(1366, 768), layout="Turkish")
         self.assertGreater(len(atlas["shortcuts"]), 10)
-        self.assertGreater(len(atlas["apps"]), 10)
+        self.assertEqual(atlas["apps"], installed)
         self.assertEqual([p["target"] for p in atlas["panels"]], ["my_clock"])
         self.assertGreater(len(atlas["ui_landmarks"]), 10)
 
