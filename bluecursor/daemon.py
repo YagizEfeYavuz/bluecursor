@@ -1,0 +1,927 @@
+"""Background daemon coordinating Wayland overlay, KWin tracking, and EIS input."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import signal
+import socket
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk
+
+from .config import (
+    AI_PROFILES,
+    DEFAULT_DRAG_DURATION_MS,
+    DEFAULT_SCREENSHOT_PATH,
+    INJECT_SUPPRESS_SEC,
+    MAX_MOVE_DURATION_MS,
+    MIN_MOVE_DURATION_MS,
+    PID_PATH,
+    RUNTIME_DIR,
+    SOCKET_PATH,
+    detect_compositor_backend,
+    resolve_ai_theme,
+)
+from .context import collect_context
+from .hyprland_bridge import HyprlandBridge
+from .input_driver import InputDriver
+from .kwin_bridge import KWinBridge, capture_screen_image, capture_screenshot
+from .locator import find_text_targets, find_ui_elements, launch_application
+from .overlay import OverlayManager
+
+
+def _adaptive_duration_ms(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    requested: int | None,
+    instant: bool = False,
+) -> int:
+    if instant:
+        return 0
+    if requested is not None:
+        return max(0, int(requested))
+    dist = math.hypot(x1 - x0, y1 - y0)
+    if dist < 4.0:
+        return 0
+    return max(MIN_MOVE_DURATION_MS, min(MAX_MOVE_DURATION_MS, int(12 + dist * 0.045)))
+
+
+READONLY_CMDS = frozenset({
+    "ping",
+    "profiles",
+    "status",
+    "windows",
+    "context",
+    "screenshot",
+    "find_text",
+    "ui_tree",
+})
+
+
+class MultiAILease:
+    """Thread-safe FIFO lease & wait queue preventing multiple AIs from colliding."""
+
+    def __init__(self, default_ttl: float = 30.0, default_wait_ms: int = 5000) -> None:
+        self.default_ttl = default_ttl
+        self.default_wait_ms = default_wait_ms
+        self._cond = threading.Condition()
+        self._owner: str | None = None
+        self._label: str | None = None
+        self._acquired_at: float = 0.0
+        self._expires_at: float = 0.0
+        self._waiters: list[str] = []
+
+    def _purge_expired_unlocked(self, now: float) -> None:
+        if self._owner is not None and now >= self._expires_at:
+            self._owner = None
+            self._label = None
+            self._acquired_at = 0.0
+            self._expires_at = 0.0
+            self._cond.notify_all()
+
+    def holder(self) -> str | None:
+        with self._cond:
+            self._purge_expired_unlocked(time.monotonic())
+            return self._owner
+
+    def status(self) -> dict[str, Any]:
+        with self._cond:
+            now = time.monotonic()
+            self._purge_expired_unlocked(now)
+            return {
+                "owner": self._owner,
+                "label": self._label,
+                "expires_in_s": round(max(0.0, self._expires_at - now), 2) if self._owner else 0.0,
+                "queue": list(self._waiters),
+            }
+
+    def acquire(
+        self,
+        owner: str,
+        label: str,
+        ttl_sec: float | None = None,
+        wait_ms: int | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        ttl = max(1.0, min(120.0, float(ttl_sec if ttl_sec is not None else self.default_ttl)))
+        wait_dur = max(0, int(wait_ms if wait_ms is not None else self.default_wait_ms))
+        deadline = time.monotonic() + wait_dur / 1000.0
+        with self._cond:
+            now = time.monotonic()
+            self._purge_expired_unlocked(now)
+
+            if force:
+                self._owner = owner
+                self._label = label
+                self._acquired_at = now
+                self._expires_at = now + ttl
+                self._cond.notify_all()
+                return {"ok": True, "owner": owner, "label": label, "expires_in_s": round(ttl, 2), "forced": True}
+
+            can_take = (self._owner is None and (not self._waiters or self._waiters[0] == owner)) or self._owner == owner
+            if not can_take and wait_dur > 0:
+                if owner not in self._waiters:
+                    self._waiters.append(owner)
+                try:
+                    while True:
+                        now = time.monotonic()
+                        self._purge_expired_unlocked(now)
+                        if (self._owner is None and (not self._waiters or self._waiters[0] == owner)) or self._owner == owner:
+                            can_take = True
+                            break
+                        rem = min(deadline - now, max(0.05, self._expires_at - now))
+                        if rem <= 0:
+                            break
+                        self._cond.wait(timeout=rem)
+                finally:
+                    if owner in self._waiters:
+                        self._waiters.remove(owner)
+                    if self._owner is None and self._waiters:
+                        self._cond.notify_all()
+
+            now = time.monotonic()
+            self._purge_expired_unlocked(now)
+            if (self._owner is None and (not self._waiters or self._waiters[0] == owner)) or self._owner == owner:
+                self._owner = owner
+                self._label = label
+                if self._acquired_at <= 0.0:
+                    self._acquired_at = now
+                self._expires_at = now + ttl
+                return {"ok": True, "owner": owner, "label": label, "expires_in_s": round(ttl, 2)}
+
+            return {
+                "ok": False,
+                "busy": True,
+                "error": f"İmleç şu an {self._label or self._owner} tarafından kullanılıyor",
+                "held_by": self._owner,
+                "held_label": self._label,
+                "expires_in_s": round(max(0.0, self._expires_at - now), 2),
+                "queue": list(self._waiters),
+            }
+
+    def release(self, owner: str, force: bool = False) -> dict[str, Any]:
+        with self._cond:
+            now = time.monotonic()
+            self._purge_expired_unlocked(now)
+            if self._owner is None:
+                return {"ok": True, "released": False, "owner": None}
+            if not force and self._owner != owner:
+                return {
+                    "ok": False,
+                    "busy": True,
+                    "error": f"Kilit {self._label or self._owner} üzerinde; --force olmadan serbest bırakılamaz",
+                    "held_by": self._owner,
+                    "held_label": self._label,
+                    "expires_in_s": round(max(0.0, self._expires_at - now), 2),
+                }
+            prev = self._owner
+            self._owner = None
+            self._label = None
+            self._acquired_at = 0.0
+            self._expires_at = 0.0
+            self._cond.notify_all()
+            return {"ok": True, "released": True, "previous_owner": prev}
+
+
+class BlueCursorDaemon:
+    """Single-instance daemon owning the overlay windows and EIS input session."""
+
+    def __init__(self, show_badge: bool = False) -> None:
+        self.overlay = OverlayManager(show_badge=show_badge)
+        backend = detect_compositor_backend()
+        bridge_cls = HyprlandBridge if backend == "hyprland" else KWinBridge
+        self.kwin: Any = bridge_cls(
+            on_user_cursor=self._on_user_cursor,
+            on_dbus_start=lambda: self.overlay.activate("AI KONTROL • 2. İMLEÇ"),
+            on_dbus_stop=lambda: self.overlay.deactivate(),
+        )
+        self.driver = InputDriver(self.kwin)
+
+        self.user_cursor: tuple[float, float] | None = None
+        self._injecting = False
+        self._suppress_until = 0.0
+        self._hovering = False
+        self._pre_hover_cursor: tuple[float, float] | None = None
+        self._user_moved_since_hover = False
+        self._action_lock = threading.Lock()
+        self._lease = MultiAILease()
+        self._stop_event = threading.Event()
+        self._server_sock: socket.socket | None = None
+
+    def _on_user_cursor(self, x: float, y: float) -> None:
+        now = time.monotonic()
+        if self._injecting or now < self._suppress_until:
+            return
+        self.user_cursor = (x, y)
+        if self._hovering:
+            self._user_moved_since_hover = True
+            self._hovering = False
+
+    def _fresh_user_cursor(self) -> tuple[float, float] | None:
+        if (
+            not self._injecting
+            and time.monotonic() >= self._suppress_until
+            and hasattr(self.kwin, "get_cursor_pos")
+        ):
+            pos = self.kwin.get_cursor_pos()
+            if pos is not None:
+                self.user_cursor = pos
+        return self.user_cursor
+
+    def _clamp_xy(self, x: float, y: float) -> tuple[float, float]:
+        ox = float(getattr(self.driver, "screen_origin_x", 0))
+        oy = float(getattr(self.driver, "screen_origin_y", 0))
+        w = max(1, self.driver.screen_width)
+        h = max(1, self.driver.screen_height)
+        return (max(ox, min(ox + float(w - 1), float(x))), max(oy, min(oy + float(h - 1), float(y))))
+
+    def _resolve_target_xy(self, req: dict[str, Any], default_current: bool = False) -> tuple[float, float]:
+        has_xy = "x" in req and "y" in req and req["x"] is not None and req["y"] is not None
+        win_q = req.get("window")
+        if win_q and not has_xy:
+            # Default to window center if only window is given
+            _, _, win = self.kwin.resolve_window_point(0.5, 0.5, window_query=str(win_q), norm=True, focus=bool(req.get("focus", True)))
+            assert win is not None
+            return self._clamp_xy(win["cx"], win["cy"])
+        if not has_xy:
+            if default_current:
+                return self._clamp_xy(self.overlay.state.cursor_x, self.overlay.state.cursor_y)
+            raise ValueError("Missing target coordinates (x, y)")
+        if win_q:
+            ax, ay, _ = self.kwin.resolve_window_point(
+                float(req["x"]),
+                float(req["y"]),
+                window_query=str(win_q),
+                norm=bool(req.get("norm", False)),
+                focus=bool(req.get("focus", True)),
+            )
+            return self._clamp_xy(ax, ay)
+        return self._clamp_xy(float(req["x"]), float(req["y"]))
+
+    def _wait_window_match(self, query: str, timeout_ms: int = 4000, focus: bool = True) -> dict[str, Any]:
+        q = query.strip().lower()
+        deadline = time.monotonic() + max(0.05, timeout_ms / 1000.0)
+        while True:
+            for win in self.kwin.list_windows():
+                cls = str(win.get("cls", "")).lower()
+                cap = str(win.get("caption", "")).lower()
+                if q in cls or q in cap:
+                    if focus:
+                        focused = self.kwin.focus_window(query)
+                        if focused.get("found"):
+                            return {"ok": True, "found": True, **focused}
+                    return {"ok": True, "found": True, **win}
+            if time.monotonic() >= deadline:
+                return {"ok": False, "found": False, "timeout": True, "query": query}
+            time.sleep(0.035)
+
+    def _perform_click(
+        self,
+        x: float,
+        y: float,
+        button: str = "left",
+        count: int = 1,
+        dur: int | None = None,
+        instant: bool = False,
+        keep_pointer: bool = False,
+        silent: bool = False,
+    ) -> dict[str, Any]:
+        self.driver.ensure_connected()
+        x, y = self._clamp_xy(x, y)
+        label = {
+            ("left", 1): "AI • Tıklanıyor",
+            ("left", 2): "AI • Çift Tıklanıyor",
+            ("right", 1): "AI • Sağ Tık",
+            ("middle", 1): "AI • Orta Tık",
+        }.get((button, count), "AI • Tıklanıyor")
+
+        if not silent:
+            eff_dur = 0 if instant else dur
+            self._glide_and_wait(x, y, eff_dur, label)
+            self._run_on_gtk(lambda: self.overlay.trigger_click(x, y, style=button, double=(count > 1)))
+
+        restore_to = None if keep_pointer else self._fresh_user_cursor()
+        self._injecting = True
+        self._suppress_until = time.monotonic() + INJECT_SUPPRESS_SEC
+        try:
+            res = self.driver.click(x, y, button_name=button, count=count, restore_to=restore_to)
+            self._hovering = keep_pointer
+        finally:
+            self._suppress_until = time.monotonic() + INJECT_SUPPRESS_SEC
+            self._injecting = False
+        res.update({"x": x, "y": y, "button": button, "count": count})
+        return res
+
+    def _run_on_gtk(self, fn: Any) -> Any:
+        done = threading.Event()
+        box: dict[str, Any] = {}
+
+        def wrapper() -> bool:
+            try:
+                box["res"] = fn()
+            except Exception as exc:
+                box["err"] = exc
+            finally:
+                done.set()
+            return False
+
+        GLib.idle_add(wrapper)
+        done.wait()
+        if "err" in box:
+            raise box["err"]
+        return box.get("res")
+
+    def _glide_and_wait(self, x: float, y: float, duration_ms: int | None, status: str | None = None) -> None:
+        arrived = threading.Event()
+
+        def start_glide() -> None:
+            if not self.overlay.state.active:
+                self.overlay.activate(status or "AI KONTROL • 2. İMLEÇ")
+            elif status:
+                self.overlay.set_status(status)
+            dur = _adaptive_duration_ms(
+                self.overlay.state.cursor_x,
+                self.overlay.state.cursor_y,
+                x,
+                y,
+                duration_ms,
+            )
+            self.overlay.glide_to(x, y, dur, on_done=arrived.set)
+
+        self._run_on_gtk(start_glide)
+        arrived.wait(timeout=5.0)
+
+    def _maybe_apply_profile(self, req: dict[str, Any]) -> None:
+        if "profile" not in req and "label" not in req and "color" not in req:
+            return
+        prof = req.get("profile")
+        lbl = req.get("label")
+        col = req.get("color")
+        target = resolve_ai_theme(prof, lbl, col)
+        if target != self.overlay.state.theme:
+            self._run_on_gtk(lambda: self.overlay.set_profile(prof, lbl, col))
+
+    def _caller_identity(self, req: dict[str, Any]) -> tuple[str, str]:
+        th = resolve_ai_theme(req.get("profile"), req.get("label"), req.get("color"))
+        owner = str(req.get("owner") or th.name)
+        label = str(req.get("label") or th.label)
+        return owner, label
+
+    def handle_command(self, req: dict[str, Any]) -> dict[str, Any]:
+        cmd = str(req.get("cmd", "")).lower()
+        if cmd == "shutdown":
+            with self._action_lock:
+                return self._dispatch_unlocked(req)
+
+        caller, caller_label = self._caller_identity(req)
+        force = bool(req.get("force", False))
+        wait_ms = int(req.get("wait_lock_ms", 5000))
+        ttl_sec = float(req.get("ttl_sec", 30.0))
+
+        if cmd in READONLY_CMDS:
+            with self._action_lock:
+                holder = self._lease.holder()
+                if holder is None or holder == caller:
+                    self._maybe_apply_profile(req)
+                return self._dispatch_unlocked(req)
+
+        if cmd == "unlock":
+            return self._lease.release(caller, force=force)
+
+        if cmd == "lock":
+            acq = self._lease.acquire(caller, caller_label, ttl_sec=ttl_sec, wait_ms=wait_ms, force=force)
+            if not acq.get("ok"):
+                return acq
+            with self._action_lock:
+                self._maybe_apply_profile(req)
+            return {**acq, "lock": self._lease.status()}
+
+        if cmd == "stop":
+            holder = self._lease.holder()
+            if holder is not None and holder != caller and not force:
+                acq = self._lease.acquire(caller, caller_label, ttl_sec=5.0, wait_ms=wait_ms, force=False)
+                if not acq.get("ok"):
+                    return acq
+            with self._action_lock:
+                try:
+                    return self._dispatch_unlocked(req)
+                finally:
+                    self._lease.release(caller, force=True)
+
+        # All other mutating commands acquire/refresh the Multi-AI FIFO lease first
+        acq = self._lease.acquire(caller, caller_label, ttl_sec=ttl_sec, wait_ms=wait_ms, force=force)
+        if not acq.get("ok"):
+            return acq
+        with self._action_lock:
+            self._maybe_apply_profile(req)
+            try:
+                return self._dispatch_unlocked(req)
+            finally:
+                if cmd == "batch" and req.get("auto_session"):
+                    self._lease.release(caller, force=True)
+
+    def _dispatch_unlocked(self, req: dict[str, Any]) -> dict[str, Any]:
+        cmd = str(req.get("cmd", "")).lower()
+        if True:
+            if cmd == "ping":
+                return {"ok": True, "pong": True, "active": self.overlay.state.active}
+
+            if cmd == "profiles":
+                return {
+                    "ok": True,
+                    "current": self.overlay.state.theme.name,
+                    "profiles": {
+                        k: {
+                            "label": v.label,
+                            "hex": "#{:02X}{:02X}{:02X}".format(
+                                int(v.primary_rgb[0] * 255),
+                                int(v.primary_rgb[1] * 255),
+                                int(v.primary_rgb[2] * 255),
+                            ),
+                        }
+                        for k, v in AI_PROFILES.items()
+                    },
+                }
+
+            if cmd == "windows":
+                return {"ok": True, "windows": self.kwin.list_windows()}
+
+            if cmd == "focus":
+                query = str(req.get("query") or "")
+                if not query:
+                    return {"ok": False, "error": "focus requires query"}
+                return self.kwin.focus_window(query)
+
+            if cmd == "launch":
+                app_name = str(req.get("app") or req.get("query") or "")
+                res = launch_application(app_name)
+                if not res.get("ok"):
+                    return res
+                if bool(req.get("wait_window", True)):
+                    win_q = str(req.get("window_query") or app_name)
+                    wait_res = self._wait_window_match(
+                        win_q,
+                        timeout_ms=int(req.get("timeout_ms") or 4000),
+                        focus=True,
+                    )
+                    res["window"] = wait_res if wait_res.get("found") else None
+                return res
+
+            if cmd == "wait_window":
+                query = str(req.get("query") or "")
+                if not query:
+                    return {"ok": False, "error": "wait_window requires query"}
+                return self._wait_window_match(
+                    query,
+                    timeout_ms=int(req.get("timeout_ms") or 5000),
+                    focus=bool(req.get("focus", True)),
+                )
+
+            if cmd in ("find_text", "click_text"):
+                query = str(req.get("query") or "")
+                win_q = req.get("window")
+                region: tuple[int, int, int, int] | None = None
+                if win_q:
+                    win = self.kwin.focus_window(str(win_q))
+                    if not win.get("found"):
+                        return {"ok": False, "error": f"Window not found: {win_q}", "matches": []}
+                    region = (int(win["x"]), int(win["y"]), int(win["w"]), int(win["h"]))
+                elif req.get("region"):
+                    reg = req["region"]
+                    if isinstance(reg, str):
+                        parts = [int(float(v.strip())) for v in reg.split(",")]
+                        region = (parts[0], parts[1], parts[2], parts[3])
+                    elif isinstance(reg, (list, tuple)) and len(reg) == 4:
+                        region = (int(reg[0]), int(reg[1]), int(reg[2]), int(reg[3]))
+                img = capture_screen_image(region=region)
+                off_x = region[0] if region else 0
+                off_y = region[1] if region else 0
+                ocr = find_text_targets(img, query=query, offset_x=off_x, offset_y=off_y)
+                if cmd == "find_text" or not ocr.get("ok"):
+                    return ocr
+                matches = ocr.get("matches") or []
+                idx = int(req.get("index", 0))
+                if idx < 0 or idx >= len(matches):
+                    return {"ok": False, "error": f"Text not found on screen: {query}", "matches": matches}
+                target = matches[idx]
+                click_res = self._perform_click(
+                    float(target["x"]),
+                    float(target["y"]),
+                    button=str(req.get("button", "left")),
+                    count=int(req.get("count", 1)),
+                    dur=req.get("duration_ms"),
+                    instant=bool(req.get("instant", False)),
+                    keep_pointer=bool(req.get("keep_pointer", False)),
+                    silent=bool(req.get("silent", False)),
+                )
+                click_res["matched"] = target
+                return click_res
+
+            if cmd in ("ui_tree", "find_ui", "click_ui"):
+                query = str(req.get("query") or "")
+                app_q = str(req.get("app") or "")
+                ui_res = find_ui_elements(query=query, app_query=app_q)
+                if cmd in ("ui_tree", "find_ui") or not ui_res.get("ok"):
+                    return ui_res
+                elements = ui_res.get("elements") or []
+                idx = int(req.get("index", 0))
+                if idx < 0 or idx >= len(elements):
+                    return {"ok": False, "error": f"UI element not found: {query}", "elements": elements[:10]}
+                target = elements[idx]
+                click_res = self._perform_click(
+                    float(target["x"]),
+                    float(target["y"]),
+                    button=str(req.get("button", "left")),
+                    count=int(req.get("count", 1)),
+                    dur=req.get("duration_ms"),
+                    instant=bool(req.get("instant", False)),
+                    keep_pointer=bool(req.get("keep_pointer", False)),
+                    silent=bool(req.get("silent", False)),
+                )
+                click_res["matched"] = target
+                return click_res
+
+            if cmd == "batch":
+                steps = req.get("steps") or []
+                silent = bool(req.get("silent", False))
+                instant = bool(req.get("instant", False))
+                auto_session = bool(req.get("auto_session", False)) and not silent
+                results: list[dict[str, Any]] = []
+                if auto_session:
+                    results.append(self._dispatch_unlocked({"cmd": "start"}))
+                try:
+                    for item in steps:
+                        if "wait_ms" in item and "cmd" not in item:
+                            time.sleep(float(item["wait_ms"]) / 1000.0)
+                            results.append({"ok": True, "waited_ms": item["wait_ms"]})
+                        else:
+                            step = dict(item)
+                            if silent and "silent" not in step:
+                                step["silent"] = True
+                            if instant and "instant" not in step:
+                                step["instant"] = True
+                            results.append(self._dispatch_unlocked(step))
+                finally:
+                    if auto_session:
+                        results.append(self._dispatch_unlocked({"cmd": "stop"}))
+                return {"ok": all(r.get("ok", False) for r in results), "results": results}
+
+            if cmd == "status":
+                self.driver.refresh_geometry()
+                cur_user = self._fresh_user_cursor()
+                return {
+                    "ok": True,
+                    "active": self.overlay.state.active,
+                    "backend": getattr(self.kwin, "backend_name", "kwin"),
+                    "profile": self.overlay.state.theme.name,
+                    "label": self.overlay.state.theme.label,
+                    "ai_cursor": [round(self.overlay.state.cursor_x, 1), round(self.overlay.state.cursor_y, 1)],
+                    "user_cursor": list(cur_user) if cur_user else None,
+                    "screen": [self.driver.screen_width, self.driver.screen_height],
+                    "layout": self.driver.keyboard_layout,
+                    "badge": self.overlay.state.show_badge,
+                    "lock": self._lease.status(),
+                }
+
+            if cmd == "context":
+                shot_path = req.get("screenshot")
+                clean = bool(req.get("clean", True))
+                hid = False
+                if shot_path and clean and self.overlay.state.active:
+                    self._run_on_gtk(lambda: self.overlay.set_screenshot_hidden(True))
+                    hid = True
+                    time.sleep(0.045)
+                try:
+                    return collect_context(
+                        self.kwin,
+                        include_ocr=bool(req.get("ocr", True)),
+                        include_ui=bool(req.get("ui", True)),
+                        include_clipboard=bool(req.get("clipboard", True)),
+                        screenshot_path=str(shot_path) if shot_path else None,
+                        clean_screenshot=clean,
+                        lock_state=self._lease.status(),
+                    )
+                finally:
+                    if hid:
+                        self._run_on_gtk(lambda: self.overlay.set_screenshot_hidden(False))
+
+            if cmd == "start":
+                info = self.driver.ensure_connected()
+                self.driver.refresh_geometry()
+                th = self.overlay.state.theme
+                status_text = req.get("status") or f"{th.label} • 2. İMLEÇ"
+                badge = req.get("badge")
+                def _act() -> None:
+                    if badge is not None:
+                        self.overlay.set_badge_visible(bool(badge))
+                    self.overlay.activate(str(status_text))
+                self._run_on_gtk(_act)
+                return {
+                    "ok": True,
+                    "active": True,
+                    "backend": getattr(self.kwin, "backend_name", "kwin"),
+                    "profile": th.name,
+                    "label": th.label,
+                    "screen": [info.get("w", self.driver.screen_width), info.get("h", self.driver.screen_height)],
+                    "layout": info.get("layout", self.driver.keyboard_layout),
+                }
+
+            if cmd == "stop":
+                if self._hovering and self._pre_hover_cursor is not None and not self._user_moved_since_hover:
+                    self._injecting = True
+                    self._suppress_until = time.monotonic() + INJECT_SUPPRESS_SEC
+                    try:
+                        self.driver.move_abs(*self._pre_hover_cursor)
+                    finally:
+                        self._suppress_until = time.monotonic() + INJECT_SUPPRESS_SEC
+                        self._injecting = False
+                self._hovering = False
+                self._pre_hover_cursor = None
+                self._run_on_gtk(self.overlay.deactivate)
+                return {"ok": True, "active": False}
+
+            if cmd == "set_badge":
+                visible = bool(req.get("visible", True))
+                self._run_on_gtk(lambda: self.overlay.set_badge_visible(visible))
+                return {"ok": True, "badge": visible}
+
+            if cmd == "move":
+                self.driver.ensure_connected()
+                x, y = self._resolve_target_xy(req)
+                if not req.get("silent", False):
+                    dur = 0 if req.get("instant") else req.get("duration_ms")
+                    self._glide_and_wait(x, y, dur, "AI • İmleç Hareket Ediyor")
+                else:
+                    self.overlay.state.cursor_x = x
+                    self.overlay.state.cursor_y = y
+                return {"ok": True, "x": x, "y": y}
+
+            if cmd == "hover":
+                self.driver.ensure_connected()
+                x, y = self._resolve_target_xy(req)
+                dur = 0 if req.get("instant") else req.get("duration_ms")
+                self._glide_and_wait(x, y, dur, "AI • Üzerine Geliniyor")
+                cur_user = self._fresh_user_cursor()
+                if not self._hovering and cur_user is not None:
+                    self._pre_hover_cursor = cur_user
+                    self._user_moved_since_hover = False
+                self._injecting = True
+                self._suppress_until = time.monotonic() + INJECT_SUPPRESS_SEC
+                try:
+                    self.driver.move_abs(x, y)
+                    self._hovering = True
+                finally:
+                    self._suppress_until = time.monotonic() + INJECT_SUPPRESS_SEC
+                    self._injecting = False
+                return {"ok": True, "x": x, "y": y}
+
+            if cmd in ("click", "double_click", "right_click", "middle_click"):
+                x, y = self._resolve_target_xy(req, default_current=True)
+                button = str(req.get("button", "left"))
+                count = int(req.get("count", 1))
+                if cmd == "double_click":
+                    button, count = "left", 2
+                elif cmd == "right_click":
+                    button, count = "right", 1
+                elif cmd == "middle_click":
+                    button, count = "middle", 1
+
+                return self._perform_click(
+                    x,
+                    y,
+                    button=button,
+                    count=count,
+                    dur=req.get("duration_ms"),
+                    instant=bool(req.get("instant", False)),
+                    keep_pointer=bool(req.get("keep_pointer", False)),
+                    silent=bool(req.get("silent", False)),
+                )
+
+            if cmd == "drag":
+                self.driver.ensure_connected()
+                x1, y1 = self._clamp_xy(req["x1"], req["y1"])
+                x2, y2 = self._clamp_xy(req["x2"], req["y2"])
+                dur = int(req.get("duration_ms") or DEFAULT_DRAG_DURATION_MS)
+                keep_pointer = bool(req.get("keep_pointer", False))
+
+                self._glide_and_wait(x1, y1, req.get("move_duration_ms"), "AI • Sürükleniyor")
+                restore_to = None if keep_pointer else self._fresh_user_cursor()
+
+                self._injecting = True
+                self._suppress_until = time.monotonic() + max(0.2, dur / 1000.0 + INJECT_SUPPRESS_SEC)
+                try:
+                    self.driver.move_abs(x1, y1)
+                    time.sleep(0.015)
+                    self.driver.button("left", True)
+                    self._run_on_gtk(lambda: self.overlay.set_dragging(True, x1, y1))
+
+                    steps = max(10, min(40, dur // 15))
+                    step_sleep = (dur / 1000.0) / steps
+                    for i in range(1, steps + 1):
+                        t = i / float(steps)
+                        e = 4 * t * t * t if t < 0.5 else 1 - ((-2 * t + 2) ** 3) / 2
+                        ix = x1 + (x2 - x1) * e
+                        iy = y1 + (y2 - y1) * e
+                        self.driver.move_abs(ix, iy)
+                        self._run_on_gtk(lambda px=ix, py=iy: self.overlay.glide_to(px, py, 0))
+                        time.sleep(step_sleep)
+
+                    time.sleep(0.015)
+                    self.driver.button("left", False)
+                    self._run_on_gtk(lambda: (
+                        self.overlay.set_dragging(False),
+                        self.overlay.trigger_click(x2, y2, style="left"),
+                    ))
+                    if restore_to is not None:
+                        time.sleep(0.012)
+                        self.driver.move_abs(*restore_to)
+                finally:
+                    self._suppress_until = time.monotonic() + INJECT_SUPPRESS_SEC
+                    self._injecting = False
+                return {"ok": True, "x1": x1, "y1": y1, "x2": x2, "y2": y2}
+
+            if cmd == "scroll":
+                self.driver.ensure_connected()
+                x, y = self._resolve_target_xy(req, default_current=True)
+                dx = int(req.get("dx", 0))
+                dy = int(req.get("dy", 0))
+                keep_pointer = bool(req.get("keep_pointer", False))
+                dur = 0 if req.get("instant") else req.get("duration_ms")
+                if not req.get("silent", False):
+                    self._glide_and_wait(x, y, dur, "AI • Kaydırılıyor")
+                    self._run_on_gtk(lambda: self.overlay.trigger_scroll(dx, dy))
+
+                restore_to = None if keep_pointer else self._fresh_user_cursor()
+                self._injecting = True
+                self._suppress_until = time.monotonic() + INJECT_SUPPRESS_SEC
+                try:
+                    res = self.driver.scroll(x, y, dx, dy, restore_to=restore_to)
+                finally:
+                    self._suppress_until = time.monotonic() + INJECT_SUPPRESS_SEC
+                    self._injecting = False
+                res.update({"x": x, "y": y, "dx": dx, "dy": dy})
+                return res
+
+            if cmd == "type":
+                self.driver.ensure_connected()
+                text = str(req.get("text", ""))
+                paste = bool(req.get("paste", False))
+                if not req.get("silent", False):
+                    self._run_on_gtk(lambda: (
+                        self.overlay.activate("AI • Yazılıyor"),
+                        self.overlay.trigger_type_pulse(),
+                    ))
+                return self.driver.type_text(text, paste_mode=paste)
+
+            if cmd == "key":
+                self.driver.ensure_connected()
+                combo = str(req.get("combo", ""))
+                if not req.get("silent", False):
+                    self._run_on_gtk(lambda: (
+                        self.overlay.activate(f"AI • Tuş: {combo}"),
+                        self.overlay.trigger_type_pulse(),
+                    ))
+                return self.driver.key_combo(combo)
+
+            if cmd in ("keydown", "keyup"):
+                self.driver.ensure_connected()
+                key_name = str(req.get("key", ""))
+                pressed = cmd == "keydown"
+                if not req.get("silent", False):
+                    self._run_on_gtk(lambda: (
+                        self.overlay.activate(),
+                        self.overlay.trigger_type_pulse(),
+                    ))
+                return self.driver.key_state(key_name, pressed)
+
+            if cmd == "screenshot":
+                out_path = Path(req.get("path") or DEFAULT_SCREENSHOT_PATH)
+                clean = bool(req.get("clean", False))
+                grid = bool(req.get("grid", False))
+                scale_out = float(req.get("scale") or 1.0)
+                region: tuple[int, int, int, int] | None = None
+                win_q = req.get("window")
+                if win_q:
+                    win = self.kwin.focus_window(str(win_q))
+                    if win.get("found"):
+                        region = (int(win["x"]), int(win["y"]), int(win["w"]), int(win["h"]))
+                elif req.get("region"):
+                    reg = req["region"]
+                    if isinstance(reg, str):
+                        parts = [int(float(v.strip())) for v in reg.split(",")]
+                        region = (parts[0], parts[1], parts[2], parts[3])
+                    elif isinstance(reg, (list, tuple)) and len(reg) == 4:
+                        region = (int(reg[0]), int(reg[1]), int(reg[2]), int(reg[3]))
+
+                hid = False
+                if clean and self.overlay.state.active:
+                    self._run_on_gtk(lambda: self.overlay.set_screenshot_hidden(True))
+                    hid = True
+                    time.sleep(0.045)
+                try:
+                    saved = capture_screenshot(out_path, grid=grid, region=region, scale_out=scale_out)
+                finally:
+                    if hid:
+                        self._run_on_gtk(lambda: self.overlay.set_screenshot_hidden(False))
+                return {
+                    "ok": True,
+                    "path": str(saved),
+                    "region": list(region) if region else None,
+                    "screen": [self.driver.screen_width, self.driver.screen_height],
+                }
+
+            if cmd == "shutdown":
+                GLib.idle_add(self.shutdown)
+                return {"ok": True, "shutdown": True}
+
+            return {"ok": False, "error": f"Unknown command: {cmd}"}
+
+    def _serve_socket(self) -> None:
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        if SOCKET_PATH.exists():
+            try:
+                SOCKET_PATH.unlink()
+            except OSError:
+                pass
+        PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(SOCKET_PATH))
+        os.chmod(SOCKET_PATH, 0o600)
+        srv.listen(16)
+        srv.settimeout(0.5)
+        self._server_sock = srv
+
+        while not self._stop_event.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle_client, args=(conn,), daemon=True).start()
+
+    def _handle_client(self, conn: socket.socket) -> None:
+        with conn:
+            f = conn.makefile("r", encoding="utf-8")
+            for raw in f:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    req = json.loads(line)
+                    resp = self.handle_command(req)
+                except Exception as exc:
+                    resp = {"ok": False, "error": str(exc)}
+                try:
+                    conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+                except OSError:
+                    break
+
+    def run(self) -> None:
+        self.kwin.register_dbus_and_tracker()
+        self.driver.ensure_connected()
+        signal.signal(signal.SIGTERM, lambda *_a: GLib.idle_add(self.shutdown))
+        signal.signal(signal.SIGINT, lambda *_a: GLib.idle_add(self.shutdown))
+
+        srv_thread = threading.Thread(target=self._serve_socket, daemon=True)
+        srv_thread.start()
+        Gtk.main()
+
+    def shutdown(self) -> bool:
+        self._stop_event.set()
+        if self._server_sock is not None:
+            try:
+                self._server_sock.close()
+            except OSError:
+                pass
+        self.driver.close()
+        self.kwin.close()
+        for p in (SOCKET_PATH, PID_PATH):
+            try:
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
+        Gtk.main_quit()
+        return False
+
+
+def main() -> None:
+    show_badge = "--badge" in os.sys.argv
+    daemon = BlueCursorDaemon(show_badge=show_badge)
+    daemon.run()
+
+
+if __name__ == "__main__":
+    main()
