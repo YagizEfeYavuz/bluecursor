@@ -282,13 +282,17 @@ class KWinBridge:
         js = f'''
         var out = [];
         var wins = workspace.windowList();
+        var stack = workspace.stackingOrder || wins;
         for (var i = 0; i < wins.length; i++) {{
           var w = wins[i];
           var cls = String(w.resourceClass || "");
           if (cls === "bluecursor-overlay") continue;
           var g = w.frameGeometry;
           if (!g || g.width <= 1 || g.height <= 1) continue;
+          var here = w.onAllDesktops || !w.desktops || w.desktops.indexOf(workspace.currentDesktop) >= 0;
           out.push({{
+            on_screen: Boolean(here && !w.desktopWindow && !w.dock),
+            focus_rank: stack.length - stack.indexOf(w),
             caption: String(w.caption || ""),
             cls: cls,
             x: Math.round(g.x),

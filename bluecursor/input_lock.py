@@ -122,12 +122,16 @@ class InputLock:
                     event = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
-                with self._mutex:
-                    if proc is self._proc:
-                        self._held = event.get("event") == "locked"
-                answered.set()
-                if event.get("reason") in CALLBACK_REASONS:
-                    self._on_released(event["reason"])
+                try:
+                    # The daemon hears the reason before the lock reads as free,
+                    # so no command can re-grab between an Esc and its handling.
+                    if event.get("reason") in CALLBACK_REASONS:
+                        self._on_released(event["reason"])
+                finally:
+                    with self._mutex:
+                        if proc is self._proc:
+                            self._held = event.get("event") == "locked"
+                    answered.set()
         finally:
             with self._mutex:
                 if proc is self._proc:

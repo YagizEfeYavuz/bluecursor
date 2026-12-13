@@ -92,6 +92,8 @@ class BlueCursorClient:
         try:
             res = self._raw_request({"cmd": "ping"}, timeout=0.6)
             return bool(res.get("ok"))
+        except TimeoutError:
+            return True  # busy, not dead: spawning another would orphan this one
         except OSError:
             return False
 
@@ -333,7 +335,7 @@ def main(argv: list[str] | None = None) -> int:
     force_flag = getattr(args, "force", None)
     ttl_sec = getattr(args, "ttl", None)
 
-    def _req(payload: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
+    def _req(payload: dict[str, Any], timeout: float = 90.0) -> dict[str, Any]:
         body = dict(payload)
         body.setdefault("profile", profile)
         if label_override is not None:
@@ -523,7 +525,7 @@ def main(argv: list[str] | None = None) -> int:
                 "silent": args.silent,
                 "instant": args.instant,
             },
-            timeout=60.0,
+            timeout=180.0,
         )
     elif args.subcmd == "memorize":
         status_info = _req({"cmd": "status"})

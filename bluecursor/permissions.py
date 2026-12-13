@@ -21,6 +21,7 @@ def app_at(windows: list[dict[str, Any]], x: float, y: float) -> str | None:
         w
         for w in windows
         if not w.get("minimized")
+        and w.get("on_screen", True)
         and w["x"] <= x < w["x"] + w["w"]
         and w["y"] <= y < w["y"] + w["h"]
     ]
@@ -29,6 +30,7 @@ def app_at(windows: list[dict[str, Any]], x: float, y: float) -> str | None:
     top = min(
         hits,
         key=lambda w: (
+            not w.get("special"),  # an open special workspace covers the normal one
             not w.get("fullscreen"),
             not w.get("floating"),
             w.get("focus_rank", 0 if w.get("active") else 1),

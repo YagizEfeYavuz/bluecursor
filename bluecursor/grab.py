@@ -70,22 +70,39 @@ def run_session(
     heartbeat_s: float = 5.0,
     key_wait_s: float = 3.0,
     clock: Callable[[], float] = time.monotonic,
+    scan: Callable[[set], list] | None = None,
+    scan_s: float = 1.0,
 ) -> str:
-    """Grab `devices` until a release reason occurs; return that reason."""
+    """Grab `devices` until a release reason occurs; return that reason.
+
+    `scan(known_paths)` returns lockable devices that appeared since; they are
+    grabbed too, so nothing works while the screen says input is locked.
+    """
+    devices = list(devices)
     live = {dev.fd: dev for dev in devices}
     reason = "error" if not live else _grab_idle(devices, key_wait_s, clock)
     if reason is None:
         _emit(out, event="locked", devices=len(devices))
         try:
-            reason = _hold(live, cmd_fd, max_s, heartbeat_s, clock)
+            reason = _hold(devices, live, cmd_fd, max_s, heartbeat_s, clock, scan, scan_s)
         finally:
             _ungrab_all(devices)
     _emit(out, event="released", reason=reason)
     return reason
 
 
-def _hold(live: dict, cmd_fd: int, max_s: float, heartbeat_s: float, clock: Callable[[], float]) -> str:
-    started = last_ping = clock()
+def _hold(
+    devices: list,
+    live: dict,
+    cmd_fd: int,
+    max_s: float,
+    heartbeat_s: float,
+    clock: Callable[[], float],
+    scan: Callable[[set], list] | None,
+    scan_s: float,
+) -> str:
+    started = last_ping = last_scan = clock()
+    pending: list = []  # appeared, waiting for their keys to be up
     buf = b""
     while True:
         now = clock()
@@ -93,7 +110,23 @@ def _hold(live: dict, cmd_fd: int, max_s: float, heartbeat_s: float, clock: Call
             return "max"
         if now - last_ping >= heartbeat_s:
             return "heartbeat"
+        if scan and now - last_scan >= scan_s:
+            last_scan = now
+            known = {getattr(d, "path", None) for d in [*live.values(), *pending]}
+            pending += scan(known)
+        for dev in list(pending):
+            try:
+                if dev.active_keys():
+                    continue
+                devices.append(dev)  # listed first so it is always ungrabbed
+                dev.grab()
+            except OSError:
+                return "error"
+            live[dev.fd] = dev
+            pending.remove(dev)
         wait = min(max_s - (now - started), heartbeat_s - (now - last_ping))
+        if scan:
+            wait = min(wait, scan_s)
         ready, _, _ = select.select([cmd_fd, *live], [], [], max(0.0, wait))
         # Keys first: an Esc that arrives together with a command still counts.
         for fd in [f for f in ready if f != cmd_fd]:
@@ -116,6 +149,30 @@ def _hold(live: dict, cmd_fd: int, max_s: float, heartbeat_s: float, clock: Call
                 last_ping = clock()
 
 
+def _device_scanner() -> Callable[[set], list]:
+    """Lockable devices not in `known`; other nodes are remembered and skipped."""
+    ignored: set[tuple[str, int]] = set()
+
+    def scan(known: set) -> list:
+        found = []
+        for path in list_devices():
+            try:
+                stamp = (path, os.stat(path).st_ctime_ns)  # paths get reused
+                if path in known or stamp in ignored:
+                    continue
+                dev = InputDevice(path)
+                if is_lockable(dev.capabilities()):
+                    found.append(dev)
+                else:
+                    ignored.add(stamp)
+                    dev.close()
+            except OSError:
+                continue
+        return found
+
+    return scan
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--max-s", type=float, default=300.0)
@@ -123,17 +180,10 @@ def main() -> int:
     args = ap.parse_args()
     # Backstop: no handler, so a stuck loop dies and the kernel frees the devices.
     signal.alarm(int(args.max_s) + 5)
-    devices = []
-    for path in list_devices():
-        try:
-            dev = InputDevice(path)
-            if is_lockable(dev.capabilities()):
-                devices.append(dev)
-            else:
-                dev.close()
-        except OSError:
-            continue
-    run_session(devices, sys.stdin.fileno(), sys.stdout, max_s=args.max_s, heartbeat_s=args.heartbeat_s)
+    scan = _device_scanner()
+    run_session(
+        scan(set()), sys.stdin.fileno(), sys.stdout, max_s=args.max_s, heartbeat_s=args.heartbeat_s, scan=scan
+    )
     return 0
 
 

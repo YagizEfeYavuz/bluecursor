@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
@@ -97,9 +98,22 @@ APPROVAL_PENDING_ERROR = "kullanıcı onayı bekleniyor"
 BATCH_INHERITED = ("profile", "label", "color", "space", "client_id")
 
 
-def _step_failed(res: dict[str, Any]) -> bool:
+def _step_failed(cmd: str, res: dict[str, Any]) -> bool:
+    if cmd == "find_text" and not res.get("matches"):
+        return True
     # "window" is None when launch never saw the app's window appear.
     return not res.get("ok") or res.get("found") is False or ("window" in res and res["window"] is None)
+
+
+def acquire_instance_lock(path: Path) -> Any:
+    """Open file holding an exclusive flock, or None if another daemon has it."""
+    fh = open(path, "a")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        return None
+    return fh
 
 
 def _interrupt_result() -> dict[str, Any]:
@@ -257,6 +271,7 @@ class BlueCursorDaemon:
         self._lock = InputLock(default_spawn, self._on_lock_released)
         self._interrupted_until = 0.0
         self._held_keys: set[str] = set()
+        self._lock_shown = False  # the sign currently says input is locked
         self._permissions = AppPermissions()
         self._dialog = ApprovalDialog()
         self._awaiting_approval = False
@@ -269,6 +284,11 @@ class BlueCursorDaemon:
 
     def _set_hint(self, text: str) -> None:
         self._run_on_gtk(lambda: self.overlay.set_lock_hint(text))
+
+    def _show_lock_state(self, locked: bool) -> None:
+        th = self.overlay.state.theme
+        self._set_hint(lock_hint(th.name, th.label) if locked else "Girdi kilitlenemedi")
+        self._lock_shown = locked
 
     def _release_held_keys(self) -> None:
         for key in list(self._held_keys):
@@ -295,6 +315,7 @@ class BlueCursorDaemon:
                 self._injecting = False
         self._hovering = False
         self._pre_hover_cursor = None
+        self._lock_shown = False
         self._lock.release()
         self._permissions.reset()
         self._run_on_gtk(self.overlay.deactivate)
@@ -311,9 +332,10 @@ class BlueCursorDaemon:
             self._lease.release(holder, force=True)
 
     def _tick_lock(self) -> bool:
-        held = self._lock.held
         self._lock.tick()
-        if held and not self._lock.held and self.overlay.state.active:
+        # Also catches drops nobody asked for: heartbeat, helper crash, backstop.
+        if self._lock_shown and not self._lock.held and self.overlay.state.active:
+            self._lock_shown = False
             self._set_hint("Kontrol geçici olarak sende")
         return True  # keep the GLib timer
 
@@ -430,6 +452,8 @@ class BlueCursorDaemon:
         return res
 
     def _run_on_gtk(self, fn: Any) -> Any:
+        if threading.current_thread() is threading.main_thread():
+            return fn()  # already on the GTK thread: waiting for it would deadlock
         done = threading.Event()
         box: dict[str, Any] = {}
 
@@ -489,6 +513,16 @@ class BlueCursorDaemon:
         if cmd == "shutdown":
             with self._action_lock:
                 return self._dispatch_unlocked(req)
+
+        if cmd in ("ping", "status"):
+            # Never wait behind a running command: a silent daemon looks dead.
+            if cmd == "status" and self._action_lock.acquire(blocking=False):
+                try:
+                    if self._lease.holder() in (None, self._caller_identity(req)[0]):
+                        self._maybe_apply_profile(req)
+                finally:
+                    self._action_lock.release()
+            return self._run_cmd(req)
 
         if cmd not in ALLOWED_WHEN_INTERRUPTED and self._interrupted():
             return _interrupt_result()
@@ -550,8 +584,13 @@ class BlueCursorDaemon:
         locked = False
         if cmd in LOCKING_CMDS:
             locked = self._lock.acquire()
-            th = self.overlay.state.theme
-            self._set_hint(lock_hint(th.name, th.label) if locked else "Girdi kilitlenemedi")
+            if self._interrupted():  # Esc arrived while grabbing
+                self._lock.release()
+                return _interrupt_result()
+            # Never hold input without a visible sign, silent commands included.
+            if locked and not self.overlay.state.active:
+                self._run_on_gtk(self.overlay.activate)
+            self._show_lock_state(locked)
         # A batch converts step by step, not as a whole.
         key = None
         if req.get("space") == "screenshot" and cmd != "batch":
@@ -563,8 +602,9 @@ class BlueCursorDaemon:
             res = self._to_caller(cmd, req, key, res)
         if cmd in LOCKING_CMDS:
             if self._interrupted():
+                self._lock.release()
                 return _interrupt_result()
-            res["input_locked"] = locked
+            res["input_locked"] = self._lock.held
         return res
 
     def _refuse_app(self, req: dict[str, Any], *points: tuple[float, float]) -> dict[str, Any] | None:
@@ -599,16 +639,20 @@ class BlueCursorDaemon:
 
     def _ask_user(self, req: dict[str, Any], agent: str, app: str) -> bool:
         self._awaiting_approval = True
+        allowed = False
         try:
+            self._lock_shown = False
             self._lock.release()
             self._set_hint("İzin sorusunu yanıtla")
-            return self._dialog.ask(agent, app)
+            allowed = self._dialog.ask(agent, app)
+            return allowed
         finally:
             self._awaiting_approval = False
             self._lease.acquire(*self._caller_identity(req), wait_ms=0)
-            locked = self._lock.acquire()
-            th = self.overlay.state.theme
-            self._set_hint(lock_hint(th.name, th.label) if locked else "Girdi kilitlenemedi")
+            if allowed:
+                self._show_lock_state(self._lock.acquire())
+            else:
+                self._set_hint("Kontrol sende")  # refused: input stays free
 
     def _to_desktop(self, cmd: str, req: dict[str, Any], space: ShotSpace) -> dict[str, Any]:
         out = dict(req)
@@ -791,7 +835,7 @@ class BlueCursorDaemon:
                         except Exception as exc:
                             res = {"ok": False, "error": str(exc)}
                         results.append(res)
-                        if _step_failed(res):
+                        if _step_failed(str(item.get("cmd", "")), res):
                             failure = {
                                 "failed_step": index,
                                 "skipped": len(steps) - index - 1,
@@ -1202,6 +1246,10 @@ class BlueCursorDaemon:
 
 
 def main() -> None:
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    instance = acquire_instance_lock(RUNTIME_DIR / "daemon.lock")
+    if instance is None:
+        return  # another daemon is running; it keeps the socket
     show_badge = "--badge" in os.sys.argv
     daemon = BlueCursorDaemon(show_badge=show_badge)
     daemon.run()

@@ -274,6 +274,13 @@ class HyprlandBridge:
             return []
 
         active_addr = str(active_win.get("address") or "") if isinstance(active_win, dict) else ""
+        # "visible" stays true on other workspaces, so ask what the monitors show.
+        try:
+            monitors = hypr_ipc_json("monitors", timeout=1.0) or []
+        except Exception:
+            monitors = []
+        special = {(m.get("specialWorkspace") or {}).get("name") for m in monitors} - {"", None}
+        shown = special | ({(m.get("activeWorkspace") or {}).get("name") for m in monitors} - {"", None})
         out: list[dict[str, Any]] = []
         for c in clients:
             if not isinstance(c, dict):
@@ -309,6 +316,8 @@ class HyprlandBridge:
                 "floating": bool(c.get("floating", False)),
                 "fullscreen": bool(c.get("fullscreen", 0)),
                 "focus_rank": int(c.get("focusHistoryID", 0)),
+                "on_screen": not shown or bool(c.get("pinned")) or (c.get("workspace") or {}).get("name") in shown,
+                "special": (c.get("workspace") or {}).get("name") in special,
             })
         return out
 
