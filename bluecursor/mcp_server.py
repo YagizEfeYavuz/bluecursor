@@ -27,7 +27,7 @@ TOOLS = [
     },
     {
         "name": "bluecursor_stop",
-        "description": "End BlueCursor mode: fades out and hides the blue screen border and 2nd blue cursor.",
+        "description": "End BlueCursor mode: hides the screen border and AI cursor. Call when the task is done, then tell the user exactly: İşlemi bitirdim. Kontrolü geri sana verdim.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
