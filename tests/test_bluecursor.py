@@ -280,10 +280,10 @@ class TestBlueCursorUnit(unittest.TestCase):
         with mock.patch.dict(os.environ, {"BLUECURSOR_PROFILE": "custom_ai"}, clear=False):
             self.assertEqual(detect_caller_profile(), "custom_ai")
         env_clean = {k: v for k, v in os.environ.items() if not k.startswith("BLUECURSOR_")}
-        env_codex = {**env_clean, "CODEX_HOME": "/home/yagiz/.codex"}
+        env_codex = {**env_clean, "CODEX_HOME": "/home/user/.codex"}
         with mock.patch.dict(os.environ, env_codex, clear=True):
             self.assertEqual(detect_caller_profile(), "codex")
-        env_claude = {**env_clean, "CLAUDE_PROJECT_DIR": "/home/yagiz/project"}
+        env_claude = {**env_clean, "CLAUDE_PROJECT_DIR": "/home/user/project"}
         with mock.patch.dict(os.environ, env_claude, clear=True):
             self.assertEqual(detect_caller_profile(), "claude")
 
