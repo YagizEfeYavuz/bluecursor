@@ -20,12 +20,13 @@ Hyprland üzerinde geliştirildi ve denendi (tek ekran, ölçekleme yok). KDE Pl
 Bağımlılıklar ve adımlar [İngilizce README](README.md#install) içinde. Kısaca:
 
 ```bash
-git clone https://github.com/YagizEfeYavuz/bluecursor.git
-cd bluecursor
-make
-claude mcp add -s user bluecursor -- "$PWD"/bin/bluecursor-mcp --profile claude
-mkdir -p ~/.claude/skills && cp -r skills/bluecursor ~/.claude/skills/
+npm install -g bluecursor
+bluecursor-setup            # iki girdi yardımcısını derler
+claude mcp add -s user bluecursor -- "$(command -v bluecursor-mcp)" --profile claude
+mkdir -p ~/.claude/skills && cp -r "$(npm root -g)/bluecursor/skills/bluecursor" ~/.claude/skills/
 ```
+
+Windows ve macOS henüz desteklenmiyor.
 
 Kilit için kullanıcının `input` grubunda olması gerekir (`sudo usermod -aG input "$USER"`). Bu grup, çalıştırdığın **her** programa tuş vuruşlarını okuma izni verir.
 

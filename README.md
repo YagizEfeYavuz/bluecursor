@@ -24,7 +24,7 @@ Multiple monitors and display scaling are not handled yet.
 
 ## Install
 
-Arch package names; adjust for your distribution. Tested with Python 3.14.
+Install the system packages first. Arch package names; adjust for your distribution. Tested with Python 3.14.
 
 ```bash
 sudo pacman -S python python-gobject python-cairo python-evdev python-pillow gtk3 gtk-layer-shell tesseract tesseract-data-eng grim wl-clipboard libei libxkbcommon wayland at-spi2-core
@@ -33,11 +33,20 @@ sudo pacman -S python python-gobject python-cairo python-evdev python-pillow gtk
 On KDE also install `spectacle`; for Turkish OCR add `tesseract-data-tur`.
 
 ```bash
+npm install -g bluecursor
+bluecursor-setup            # builds the two input helpers
+```
+
+`bluecursor-setup` needs a C compiler and `make` (`base-devel` on Arch). If your global npm folder belongs to root, run both with `sudo`.
+
+Or from source:
+
+```bash
 git clone https://github.com/YagizEfeYavuz/bluecursor.git
 cd bluecursor
 make
 mkdir -p ~/.local/bin
-ln -s "$PWD"/bin/bluecursor "$PWD"/bin/bluecursor-daemon "$PWD"/bin/bluecursor-mcp ~/.local/bin/
+ln -s "$PWD"/bin/bluecursor "$PWD"/bin/bluecursor-daemon "$PWD"/bin/bluecursor-mcp "$PWD"/bin/bluecursor-setup ~/.local/bin/
 ```
 
 ### Input lock permission
@@ -55,22 +64,22 @@ Be aware that this group lets **any** program you run read your keystrokes. With
 Claude Code:
 
 ```bash
-claude mcp add -s user bluecursor -- ~/.local/bin/bluecursor-mcp --profile claude
+claude mcp add -s user bluecursor -- "$(command -v bluecursor-mcp)" --profile claude
 ```
 
 Codex:
 
 ```bash
-codex mcp add bluecursor -- ~/.local/bin/bluecursor-mcp --profile codex
+codex mcp add bluecursor -- "$(command -v bluecursor-mcp)" --profile codex
 ```
 
 Then install the skill that teaches the agent how to use it:
 
 ```bash
-mkdir -p ~/.claude/skills && cp -r skills/bluecursor ~/.claude/skills/
+mkdir -p ~/.claude/skills && cp -r "$(npm root -g)/bluecursor/skills/bluecursor" ~/.claude/skills/
 ```
 
-For Codex and other agents, copy `skills/bluecursor` into their skills folder (for example `~/.agents/skills/`).
+From a source checkout the folder is `skills/bluecursor`. For Codex and other agents, copy it into their skills folder (for example `~/.agents/skills/`).
 
 ## Command line
 
@@ -106,6 +115,12 @@ python3 -m unittest discover -s tests
 ```
 
 The tests need a running Wayland session. They replace the input devices with fakes, so they never lock your keyboard.
+
+## Releases
+
+Bump the version in `package.json` and `bluecursor/__init__.py`, then push a `vX.Y.Z` tag: GitHub Actions tests it and publishes to npm.
+
+Windows and macOS are not supported yet.
 
 ## License
 

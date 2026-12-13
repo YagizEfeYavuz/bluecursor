@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Install dependencies
+        run: >
+          pacman -Syu --noconfirm --needed git base-devel nodejs npm sway ttf-dejavu
+          python python-gobject python-cairo python-evdev python-pillow gtk3 gtk-layer-shell
+          tesseract tesseract-data-eng tesseract-data-tur grim wl-clipboard
+          libei libxkbcommon wayland at-spi2-core
+
+      - uses: actions/checkout@v7
+
+      - name: Build input helpers
+        run: make
+
+      - name: Test under a headless compositor
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          echo "output * resolution 1366x768" > /tmp/sway.conf
+          WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
+            sway -c /tmp/sway.conf > /tmp/sway.log 2>&1 &
+          for _ in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/wayland-1" ] && break; sleep 0.2; done
+          [ -S "$XDG_RUNTIME_DIR/wayland-1" ] || { cat /tmp/sway.log; exit 1; }
+          WAYLAND_DISPLAY=wayland-1 python -m unittest discover -s tests
+
+      - name: Install the npm package and run it
+        run: |
+          npm pack
+          npm install -g --prefix /tmp/prefix ./bluecursor-*.tgz
+          /tmp/prefix/bin/bluecursor-setup
+          /tmp/prefix/bin/bluecursor --help > /dev/null

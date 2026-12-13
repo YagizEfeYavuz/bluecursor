@@ -1,0 +1,33 @@
+{
+  "name": "bluecursor",
+  "version": "1.0.0",
+  "description": "Computer use for AI agents on Linux Wayland: a second AI cursor, locked input with Esc to take back, per-app permission",
+  "keywords": ["computer-use", "mcp", "wayland", "hyprland", "kde", "ai-agent", "claude", "codex"],
+  "license": "(MIT AND GPL-3.0-only)",
+  "author": "YagizEfeYavuz",
+  "repository": { "type": "git", "url": "git+https://github.com/YagizEfeYavuz/bluecursor.git" },
+  "homepage": "https://github.com/YagizEfeYavuz/bluecursor#readme",
+  "bugs": "https://github.com/YagizEfeYavuz/bluecursor/issues",
+  "os": ["linux"],
+  "bin": {
+    "bluecursor": "bin/bluecursor",
+    "bluecursor-daemon": "bin/bluecursor-daemon",
+    "bluecursor-mcp": "bin/bluecursor-mcp",
+    "bluecursor-setup": "bin/bluecursor-setup"
+  },
+  "files": [
+    "bin/bluecursor",
+    "bin/bluecursor-daemon",
+    "bin/bluecursor-mcp",
+    "bin/bluecursor-setup",
+    "bluecursor/*.py",
+    "src/",
+    "assets/",
+    "skills/",
+    "Makefile",
+    "README.tr.md"
+  ],
+  "scripts": {
+    "test": "python3 -m unittest discover -s tests"
+  }
+}

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Build the input helpers: bluecursor-wl (Hyprland) and bluecursor-ei (KDE).
+set -uo pipefail
+SELF_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
+ROOT_DIR="$(cd -- "$(dirname -- "$SELF_PATH")/.." && pwd)"
+failed=0
+for helper in bluecursor-wl bluecursor-ei; do
+  if ! "${MAKE:-make}" -s -C "$ROOT_DIR" "bin/$helper"; then
+    echo "bluecursor: could not build $helper" >&2
+    failed=1
+  fi
+done
+if [ "$failed" -ne 0 ]; then
+  echo "bluecursor: install the build dependencies (see README, Install), then run bluecursor-setup again" >&2
+fi
+exit "$failed"

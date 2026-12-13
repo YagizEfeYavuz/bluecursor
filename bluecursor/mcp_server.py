@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .atlas import get_atlas_path, load_or_build_atlas, query_atlas
 from .client import BlueCursorClient, detect_caller_profile
 from .config import DEFAULT_SCREENSHOT_PATH
@@ -495,7 +496,7 @@ def main() -> int:
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "bluecursor", "version": "0.2.0"},
+                    "serverInfo": {"name": "bluecursor", "version": __version__},
                 },
             })
         elif method == "notifications/initialized":

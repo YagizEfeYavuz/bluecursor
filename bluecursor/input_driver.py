@@ -60,6 +60,9 @@ class InputDriver:
     def _start_helper_locked(self) -> dict[str, Any]:
         self._stop_helper_locked()
         backend = getattr(self._kwin, "backend_name", "kwin")
+        helper = WL_HELPER_BIN if backend == "hyprland" else EI_HELPER_BIN
+        if not helper.exists():
+            raise RuntimeError(f"{helper.name} is not built; run: bluecursor-setup")
         if backend == "hyprland":
             ox, oy, w, h = self._kwin.get_desktop_geometry()
             self.screen_origin_x = int(ox)
