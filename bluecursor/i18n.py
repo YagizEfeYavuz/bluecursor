@@ -6,6 +6,8 @@ Set BLUECURSOR_LANG=tr|en to override the locale.
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 STRINGS: dict[str, dict[str, str]] = {
@@ -120,12 +122,42 @@ STRINGS: dict[str, dict[str, str]] = {
 }
 
 
+# Where systemd keeps the PC's language, for a process that was started without one.
+LOCALE_FILES = (Path.home() / ".config" / "locale.conf", Path("/etc/locale.conf"))
+
+
+def _system_locale() -> dict[str, str]:
+    for path in LOCALE_FILES:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            continue
+        pairs = (line.partition("=") for line in text.splitlines())
+        values = {k.strip(): v.strip().strip("\"'") for k, _, v in pairs}
+        if values.get("LANG") or values.get("LC_MESSAGES"):
+            return values
+    return {}
+
+
+def _language_of(values: Mapping[str, str]) -> str | None:
+    """"tr" or "en" as these locale variables ask for it, None when they name no language."""
+    locale = next((values[k] for k in ("LC_ALL", "LC_MESSAGES", "LANG") if values.get(k)), "")
+    if locale.split(".")[0] in ("", "C", "POSIX"):
+        return None
+    # LANGUAGE is the display language; LANG may only be there for dates and numbers.
+    for wanted in values.get("LANGUAGE", "").split(":"):
+        if wanted[:2].lower() in STRINGS:
+            return wanted[:2].lower()
+    return "tr" if locale.lower().startswith("tr") else "en"
+
+
 def language() -> str:
     forced = os.environ.get("BLUECURSOR_LANG", "").strip().lower()
-    locale = forced or next(
-        (os.environ[k] for k in ("LC_ALL", "LC_MESSAGES", "LANG") if os.environ.get(k)), ""
-    )
-    return "tr" if locale.lower().startswith("tr") else "en"
+    if forced:
+        return "tr" if forced.startswith("tr") else "en"
+    if os.environ.get("LC_ALL", "").split(".")[0] in ("C", "POSIX"):
+        return "en"
+    return _language_of(os.environ) or _language_of(_system_locale()) or "en"
 
 
 def t(key: str, **fields: Any) -> str:

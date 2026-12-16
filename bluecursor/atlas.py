@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import detect_compositor_backend
+from .i18n import language
 
 DEFAULT_ATLAS_PATH = Path.home() / ".config" / "bluecursor" / "pc_atlas.json"
 _KDE_SHORTCUTS_PATH = Path.home() / ".config" / "kglobalshortcutsrc"
@@ -160,6 +161,65 @@ def load_user_panels() -> list[dict[str, Any]]:
     except (OSError, ValueError):
         return []
     return [e for e in data if isinstance(e, dict)] if isinstance(data, list) else []
+
+
+# The built-in hints in both languages: (Turkish, English).
+_HINT_TEXTS = (
+    ("Adres çubuğuna odaklan", "Focus the address bar"),
+    ("Yeni sekme aç", "Open a new tab"),
+    ("Sekmeyi kapat", "Close the tab"),
+    ("Kapatılan sekmeyi geri aç", "Reopen the closed tab"),
+    ("Geçmiş kenar çubuğu", "History sidebar"),
+    ("Yer imleri yöneticisi", "Bookmarks manager"),
+    ("Sayfada bul", "Find in page"),
+    ("Hızlı kanal / DM geçişi", "Switch channel or DM"),
+    ("Mikrofonu sustur / aç", "Mute or unmute the microphone"),
+    ("Kulaklığı kapat / aç", "Deafen or undeafen"),
+    ("Kanal içinde ara", "Search in the channel"),
+    ("Kullanıcı ayarları", "User settings"),
+    ("Komut paleti", "Command palette"),
+    ("Dosyaya hızlı git", "Go to file"),
+    ("Dahili terminali aç/kapat", "Show or hide the terminal"),
+    ("Klasör yolu çubuğuna yaz", "Type in the folder path bar"),
+    ("Dosya ara", "Search files"),
+    ("Yeni klasör oluştur", "New folder"),
+    ("Gizli dosyaları göster/gizle", "Show or hide hidden files"),
+    ("Yeni terminal sekmesi", "New terminal tab"),
+    ("Seçili metni kopyala", "Copy the selection"),
+    ("Panodan yapıştır", "Paste from the clipboard"),
+    ("Kenar Çubuğu Aç/Kapat", "Show or hide the sidebar"),
+    ("Geri", "Back"),
+    ("Yenile", "Reload"),
+    ("Adres / Arama Çubuğu (Ctrl+L önerilir)", "Address / search bar (prefer Ctrl+L)"),
+    ("Dikey Sekme: Yeni Sekme", "Vertical tabs: new tab"),
+    ("Firefox Ana Menü (Hamburger)", "Firefox main menu (hamburger)"),
+    ("Yer İmleri (Sol Alt)", "Bookmarks (bottom left)"),
+    ("Geçmiş (Sol Alt)", "History (bottom left)"),
+    ("Sunucu Listesi (Sol Sütun)", "Server list (left column)"),
+    ("Mikrofon Sustur", "Mute microphone"),
+    ("Kulaklık Sağırlaştır", "Deafen"),
+    ("Kullanıcı Ayarları", "User Settings"),
+    ("Mesaj Yazma Kutusu", "Message box"),
+    ("Dosya Ekle (+)", "Attach file (+)"),
+    ("Discord Arama", "Discord search"),
+    ("Dosyalarda Ara", "Search in Files"),
+    ("Ev Klasörü (Kenar Çubuğu)", "Home folder (sidebar)"),
+    ("İndirilenler (Kenar Çubuğu)", "Downloads (sidebar)"),
+    ("Liste / Izgara Görünümü", "List / grid view"),
+    ("Chat Giriş Kutusu", "Chat input box"),
+)
+
+
+def _localized(atlas: dict[str, Any]) -> dict[str, Any]:
+    """Put the built-in hints, also those saved earlier, into the current language."""
+    english = language() == "en"
+    table = {tr if english else en: en if english else tr for tr, en in _HINT_TEXTS}
+    for bucket, field in (("shortcuts", "description"), ("ui_landmarks", "label")):
+        for entry in atlas.get(bucket) or []:
+            # "source" marks what was read off the screen: that stays as the app wrote it.
+            if not entry.get("source") and entry.get(field) in table:
+                entry[field] = table[entry[field]]
+    return atlas
 
 
 def _builtin_app_shortcuts_and_landmarks() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -327,7 +387,7 @@ def build_full_atlas(
             "plasma": scan_plasma_config(),
         }
 
-    return {
+    return _localized({
         "version": 1,
         "updated_at": int(time.time()),
         "system": {
@@ -341,7 +401,7 @@ def build_full_atlas(
         "apps": apps,
         "panels": panels,
         "ui_landmarks": ui_landmarks,
-    }
+    })
 
 
 def save_atlas(atlas: dict[str, Any], path: Path | None = None) -> Path:
@@ -359,7 +419,7 @@ def load_or_build_atlas(path: Path | None = None) -> dict[str, Any]:
         try:
             data = json.loads(src.read_text(encoding="utf-8"))
             if isinstance(data, dict) and "shortcuts" in data and "apps" in data:
-                return data
+                return _localized(data)
         except Exception:
             pass
     atlas = build_full_atlas()
