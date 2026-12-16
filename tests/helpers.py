@@ -75,6 +75,7 @@ def make_daemon():
     state.active = False
     state.theme = daemon_mod.resolve_ai_theme("claude")
     state.cursor_x = state.cursor_y = 0.0
+    d.overlay.appearing.return_value = False
     d.overlay.activate.side_effect = lambda *a, **k: setattr(state, "active", True)
     d.overlay.deactivate.side_effect = lambda: setattr(state, "active", False)
 

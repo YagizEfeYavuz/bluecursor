@@ -45,11 +45,11 @@ class TestBatch(unittest.TestCase):
                     self.assertEqual((res["ok"], res["failed_step"]), (False, 0))
         self.d.driver.type_text.assert_not_called()
 
-    def test_auto_session_closes_after_failure(self):
+    def test_auto_session_lets_go_of_input_after_failure(self):
         self.d.kwin.focus_window.return_value = {"ok": False, "found": False}
         self.batch({"cmd": "focus", "query": "yok"}, auto_session=True)
         self.assertFalse(self.lock.held)
-        self.assertFalse(self.d.overlay.state.active)
+        self.assertTrue(self.d.overlay.state.active)  # the cursor stays
 
     def test_inner_batch_keeps_open_session(self):
         self.d.handle_command({"cmd": "start"})

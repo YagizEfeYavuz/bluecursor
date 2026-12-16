@@ -63,6 +63,8 @@ Be aware that this group lets **any** program you run read your keystrokes. With
 
 ### Safety defaults
 
+The AI cursor and border stay on screen until the agent calls `bluecursor_stop`, you press Esc, or two minutes pass without a command.
+
 Since 1.1.0 an agent can click and type in any app without asking, and your input is not locked. To get either back, set the variable for the background daemon and restart it:
 
 ```bash

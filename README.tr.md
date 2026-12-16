@@ -11,7 +11,7 @@ Linux Wayland'da yapay zekâ ajanları için bilgisayar kontrolü. Ajan (Claude,
 - **İsteğe bağlı uygulama izni.** `BLUECURSOR_ASK=1` ile ajan bir uygulamaya ilk kez dokunacağında ekranda sana sorulur.
 - **İsabetli hedefler.** Erişilebilirlik öğeleri, OCR metni veya ekran görüntüsü koordinatı; ayrıca yakınlaştırma ve toplu adımlar.
 - **İşlem sonucunu söyler.** Tıklama ya da yazma, ekran durulana kadar bekler ve neyin değiştiğini yalnız o bölgenin görüntüsüyle bildirir; toplu adımlar ne beklediğini yazabilir, olmazsa durur.
-- **Her şey görünür.** Ajana göre renklenen ayrı imleç ve çerçeve.
+- **Her şey görünür.** Ajana göre renklenen ayrı imleç ve çerçeve. Ajan `bluecursor_stop` çağırana, Esc'e basılana ya da iki dakika komut gelmeyene kadar ekranda kalır.
 - **MCP sunucusu ve komut satırı.**
 - **Türkçe ve İngilizce** mesajlar, sistem diline göre (`BLUECURSOR_LANG=tr|en`).
 

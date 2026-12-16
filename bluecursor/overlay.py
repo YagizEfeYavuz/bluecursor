@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Any, Callable
 
 import cairo
 import gi
@@ -28,6 +28,7 @@ from .xcursor import XcursorSprite, load_cursor_pack, tint_cursor_pack
 
 FRAME_RADIUS = 18.0
 FRAME_GLOW_PX = 22
+APPEAR_SEC = 0.6
 
 
 def _rounded_rect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
@@ -80,6 +81,8 @@ class TrailPoint:
 class OverlayState:
     active: bool = False
     visible_for_screenshot: bool = True
+    observing: bool = False  # draw only what holds still, so two frames can be compared
+    shown_at: float = float("-inf")
     show_badge: bool = False
     status_text: str = "Antigravity"
     lock_hint: str = ""
@@ -174,16 +177,17 @@ class MonitorOverlayWindow(Gtk.Window):
         cr.set_operator(cairo.OPERATOR_OVER)
 
         st = self.state
-        if not st.visible_for_screenshot or st.alpha <= 0.002:
+        # An observed frame is never caught half faded: the fade would read as a change.
+        alpha = 1.0 if st.observing and st.active else st.alpha
+        if not st.visible_for_screenshot or alpha <= 0.002:
             return False
 
-        now = time.monotonic()
+        now = 0.0 if st.observing else time.monotonic()  # 0: no pulse, bounce or fading extras
         w = float(self.get_allocated_width() or self._geo.width)
         h = float(self.get_allocated_height() or self._geo.height)
-        alpha = st.alpha
 
         self._draw_blue_frame(cr, w, h, alpha, now)
-        if st.show_badge and st.status_text:
+        if st.show_badge and st.status_text and not st.observing:
             self._draw_corner_badge(cr, w, st, alpha)
         if st.lock_hint:
             self._draw_lock_hint(cr, w, st, alpha)
@@ -193,9 +197,10 @@ class MonitorOverlayWindow(Gtk.Window):
         my = float(self._geo.y)
         cr.save()
         cr.translate(-mx, -my)
-        self._draw_drag_tether(cr, st, alpha, now)
-        self._draw_trail(cr, st, alpha, now)
-        self._draw_ripples(cr, st, alpha, now)
+        if not st.observing:
+            self._draw_drag_tether(cr, st, alpha, now)
+            self._draw_trail(cr, st, alpha, now)
+            self._draw_ripples(cr, st, alpha, now)
         self._draw_cursor_if_on_monitor(cr, st, alpha, now)
         cr.restore()
         return False
@@ -349,7 +354,9 @@ class MonitorOverlayWindow(Gtk.Window):
         aura.add_color_stop_rgba(1.0, gr, gg, gb, 0.0)
         cr.set_source(aura)
         cr.arc(0, 0, 13.0, 0, 2 * math.pi)
-        cr.fill()
+        if not st.observing:  # a soft glow would have to be left out of the comparison too
+            cr.fill()
+        cr.new_path()
 
         sprites = self._sprites_for(th)
         sprite_key = "grabbing" if st.dragging and "grabbing" in sprites else "left_ptr"
@@ -592,6 +599,8 @@ class OverlayManager:
 
     def activate(self, status_text: str | None = None) -> None:
         now = time.monotonic()
+        if not self.state.active and self.state.alpha <= 0.002:
+            self.state.shown_at = now
         self.state.active = True
         if status_text:
             self.state.status_text = status_text
@@ -626,6 +635,47 @@ class OverlayManager:
     def set_badge_visible(self, visible: bool) -> None:
         self.state.show_badge = bool(visible)
         self._queue_draw_all()
+
+    def appearing(self) -> bool:
+        """Still coming on screen: the compositor fades new layers in by its own clock."""
+        return time.monotonic() - self.state.shown_at < APPEAR_SEC
+
+    def set_observing(self, observing: bool) -> None:
+        self.state.observing = observing
+        self._queue_draw_all()
+
+    def marks(self) -> list[tuple[tuple[Any, ...], tuple[int, int, int, int]]]:
+        """(key, box) of what an observed frame shows of ours, in desktop pixels.
+
+        A box whose key differs between two frames is ours, not the action's.
+        """
+        st = self.state
+        if not st.active:
+            return []
+        x, y = round(st.cursor_x), round(st.cursor_y)
+        sprite = self._sprites["left_ptr"]
+        tag = len(st.theme.label) * 7 + 18
+        out = [
+            (("cursor", x, y), (x - int(sprite.xhot) - 1, y - int(sprite.yhot) - 1,
+                                sprite.surface.get_width() + 2, sprite.surface.get_height() + 2)),
+            (("tag", x, y), (x + 7 - tag // 2, y + 24, tag, 19)),
+        ]
+        band = FRAME_GLOW_PX + 2
+        wide = len(st.lock_hint) * 9 + 40
+        for window in self.windows:
+            geo = window._geo
+            # The border is not there yet in the frame before a session's first action.
+            for side, box in (
+                ("top", (geo.x, geo.y, geo.width, band)),
+                ("bottom", (geo.x, geo.y + geo.height - band, geo.width, band)),
+                ("left", (geo.x, geo.y, band, geo.height)),
+                ("right", (geo.x + geo.width - band, geo.y, band, geo.height)),
+            ):
+                out.append(((side, geo.x, geo.y), box))
+            if st.lock_hint:
+                box = (geo.x + (geo.width - wide) // 2, geo.y + 8, wide, 32)
+                out.append((("hint", st.lock_hint, geo.x, geo.y), box))
+        return out
 
     def set_screenshot_hidden(self, hidden: bool) -> None:
         self.state.visible_for_screenshot = not hidden

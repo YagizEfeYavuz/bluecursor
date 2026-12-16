@@ -26,7 +26,7 @@ class FakeScreen:
     def __init__(self, test, d, after=(600, 300, 100, 50)):
         self.now_showing = EMPTY
         self.hidden = False
-        self.captures: list[bool] = []  # was the overlay hidden for each one
+        self.captures: list[bool] = []  # was the overlay held still (observing) for each one
         self.fail = False
         changed = frame(after, size=SIZE) if after else EMPTY
 
@@ -36,7 +36,7 @@ class FakeScreen:
 
         d.driver.click.side_effect = send
         d.driver.key_combo.side_effect = send
-        d.overlay.set_screenshot_hidden.side_effect = lambda hidden: setattr(self, "hidden", hidden)
+        d.overlay.set_observing.side_effect = lambda on: setattr(self, "hidden", on)
 
         def capture(region=None):
             if self.fail:
@@ -87,7 +87,7 @@ class TestObserve(unittest.TestCase):
         self.assertNotIn("observed", self.key())
         self.assertEqual(self.screen.captures, [])
 
-    def test_overlay_is_hidden_only_while_capturing(self):
+    def test_overlay_holds_still_only_while_capturing(self):
         self.key()  # the app is allowed, so no question in between
         self.key(observe="text")
         captures = self.screen.captures

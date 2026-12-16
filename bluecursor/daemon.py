@@ -93,6 +93,7 @@ OBSERVED_CMDS = frozenset({
 ALLOWED_WHEN_INTERRUPTED = READONLY_CMDS | {"stop", "unlock", "shutdown"}
 INTERRUPT_BLOCK_SEC = 30.0
 TYPE_CHUNK = 32  # so an Esc can stop a long text part-way
+SESSION_IDLE_SEC = 120.0  # silence after which a session nobody stopped is ended
 _LOCATIVE = {"claude": "'da", "codex": "'te", "antigravity": "'de"}
 
 
@@ -297,7 +298,7 @@ class BlueCursorDaemon:
         bridge_cls = HyprlandBridge if backend == "hyprland" else KWinBridge
         self.kwin: Any = bridge_cls(
             on_user_cursor=self._on_user_cursor,
-            on_dbus_start=lambda: self.overlay.activate(t("takeover")),
+            on_dbus_start=self._on_dbus_start,
             on_dbus_stop=lambda: self.overlay.deactivate(),
         )
         self.driver = InputDriver(self.kwin)
@@ -325,6 +326,8 @@ class BlueCursorDaemon:
         self._dialog = ApprovalDialog()
         self._awaiting_approval = False
         self._esc_count = 0
+        self._holding = False  # a session kept only so the cursor stays
+        self._last_command = 0.0
         self._cmd_epoch = threading.local()  # Esc presses seen when this command arrived
         self._keys_lock = threading.RLock()  # an input call and Esc's key release take turns
         self._spaces: dict[str, ShotSpace] = {}  # per MCP client: its last screenshot
@@ -372,7 +375,18 @@ class BlueCursorDaemon:
                     pass
             self._held_keys.clear()
 
-    def _end_session(self, restore_pointer: bool = True) -> None:
+    def _on_dbus_start(self) -> None:
+        self._last_command = self._clock()
+        self.overlay.activate(t("takeover"))
+
+    def _batch_opens_session(self, req: dict[str, Any]) -> bool:
+        """Whether this batch is the one to let go of input when it ends."""
+        return (
+            bool(req.get("auto_session", False)) and not req.get("silent")
+            and (self._holding or not self.overlay.state.active)
+        )
+
+    def _end_session(self, restore_pointer: bool = True, keep_overlay: bool = False) -> None:
         self._release_held_keys()
         if (
             restore_pointer
@@ -392,7 +406,10 @@ class BlueCursorDaemon:
         self._lock_shown = False
         self._lock.release()
         self._permissions.reset()
-        self._run_on_gtk(self.overlay.deactivate)
+        # Kept: the cursor stays where it is while the model thinks about what it saw.
+        self._holding = keep_overlay
+        if not keep_overlay:
+            self._run_on_gtk(self.overlay.deactivate)
 
     def _on_lock_released(self, reason: str) -> None:
         """The grab helper let go on its own (called from its reader thread)."""
@@ -408,6 +425,15 @@ class BlueCursorDaemon:
 
     def _tick_lock(self) -> bool:
         self._lock.tick()
+        if (
+            self.overlay.state.active
+            and self._clock() - self._last_command > SESSION_IDLE_SEC
+            and self._action_lock.acquire(blocking=False)  # a running command is not silence
+        ):
+            try:
+                self._end_session(restore_pointer=False)  # the user may be using the pointer
+            finally:
+                self._action_lock.release()
         # Also catches drops nobody asked for: heartbeat, helper crash, backstop.
         if self._lock_shown and not self._lock.held:
             self._lock_shown = False
@@ -588,6 +614,13 @@ class BlueCursorDaemon:
         return owner, label
 
     def handle_command(self, req: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return self._handle_command(req)
+        finally:
+            if str(req.get("cmd", "")).lower() not in ("ping", "status"):
+                self._last_command = self._clock()
+
+    def _handle_command(self, req: dict[str, Any]) -> dict[str, Any]:
         cmd = str(req.get("cmd", "")).lower()
         self._cmd_epoch.value = self._esc_count
         if cmd == "shutdown":
@@ -651,10 +684,11 @@ class BlueCursorDaemon:
             return acq
         with self._action_lock:
             self._maybe_apply_profile(req)
+            opens = cmd == "batch" and self._batch_opens_session(req)
             try:
                 return self._dispatch_unlocked(req)
             finally:
-                if cmd == "batch" and req.get("auto_session") and not self.overlay.state.active:
+                if opens:
                     self._lease.release(caller, force=True)
 
     def _dispatch_unlocked(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -662,6 +696,8 @@ class BlueCursorDaemon:
         if cmd not in ALLOWED_WHEN_INTERRUPTED and self._interrupted():
             return _interrupt_result()
         locked = False
+        if cmd in LOCKING_CMDS or cmd == "start":
+            self._holding = False  # a session someone means to keep, input and all
         if cmd in LOCKING_CMDS:
             locked = self._lock.acquire()
             if self._interrupted():  # Esc arrived while grabbing
@@ -752,17 +788,29 @@ class BlueCursorDaemon:
             return ShotSpace()
         return self._spaces.get(str(req.get("client_id") or self._caller_identity(req)[0]), ShotSpace())
 
-    def _grab_clean(self) -> Any:
-        """One frame of the desktop without our overlay in it."""
-        hide = self.overlay.state.active
-        if hide:
-            self._run_on_gtk(lambda: self.overlay.set_screenshot_hidden(True))
+    def _grab(self, clean: bool = False) -> Any:
+        """One frame to compare: our overlay held still, or with `clean` not there at all."""
+        active = self.overlay.state.active
+        clean = clean or (active and self.overlay.appearing())  # half drawn it cannot be compared
+        switch = self.overlay.set_screenshot_hidden if clean else self.overlay.set_observing
+        if active:
+            self._run_on_gtk(lambda: switch(True))
             time.sleep(0.045)
         try:
-            return capture_screen_image()
+            shot = capture_screen_image()
+            marks = self.overlay.marks() if active and not clean else []
+            shot.info["marks"] = {(key, tuple(box)) for key, box in marks}
+            return shot
         finally:
-            if hide:
-                self._run_on_gtk(lambda: self.overlay.set_screenshot_hidden(False))
+            if active:
+                self._run_on_gtk(lambda: switch(False))
+
+    def _without_marks(self, *shots: Any, moved_only: bool = True) -> list[Any]:
+        """The shots with our own drawing painted out where it would read as a change."""
+        before, after = shots[0].info.get("marks", set()), shots[-1].info.get("marks", set())
+        ox, oy = self.driver.screen_origin_x, self.driver.screen_origin_y
+        boxes = [(x - ox, y - oy, w, h) for _key, (x, y, w, h) in (before ^ after if moved_only else before)]
+        return [blank(shot, boxes) for shot in shots]
 
     def _focused_window(self) -> dict[str, str] | None:
         for w in self.kwin.list_windows():
@@ -799,7 +847,7 @@ class BlueCursorDaemon:
                 capture_screen_image, clock=self._clock, sleep=time.sleep,
                 interrupted=self._interrupted, react_s=0.3,
             )
-            before.update(window=self._focused_window(), frame=self._grab_clean())
+            before.update(window=self._focused_window(), frame=self._grab())
         except Exception as exc:
             before["error"] = str(exc)
 
@@ -808,7 +856,7 @@ class BlueCursorDaemon:
         if req.get("observe") not in ("auto", "text"):
             return None
         try:
-            return {"window": self._focused_window(), "frame": self._grab_clean()}
+            return {"window": self._focused_window(), "frame": self._grab()}
         except Exception as exc:
             return {"error": str(exc)}
 
@@ -828,8 +876,14 @@ class BlueCursorDaemon:
             )
             if settled is None:
                 return None
-            frame = self._grab_clean()
-            diff = effect(hide(before["frame"]), hide(frame))
+            frame = self._grab()
+            old, new = self._without_marks(before["frame"], frame)
+            diff = effect(hide(old), hide(new))
+            if diff is None and before["frame"].info.get("marks", set()) != frame.info.get("marks", set()):
+                # Nothing outside the cursor: hide it once and look where it now is.
+                frame = self._grab(clean=True)
+                old, new = self._without_marks(before["frame"], frame, moved_only=False)
+                diff = effect(hide(old), hide(new))
             seen: dict[str, Any] = {
                 "changed": diff is not None,
                 "settled": settled,
@@ -870,7 +924,10 @@ class BlueCursorDaemon:
         region = space.region_to_desktop(expect["region"]) if "region" in expect else None
         while not self._interrupted():
             hide = self._hider(req)
-            if self._shows(expect, before, region, hide):
+            met = self._shows(expect, before, region, hide)
+            if not met and "text" in expect and self._clock() >= deadline:
+                met = self._shows(expect, before, region, hide, clean=True)  # it may be under the cursor
+            if met:
                 still = wait_until_still(
                     lambda: hide(capture_screen_image()), clock=self._clock, sleep=time.sleep,
                     interrupted=self._interrupted, react_s=0.0,
@@ -878,21 +935,22 @@ class BlueCursorDaemon:
                 return None if still is None else True
             if self._clock() >= deadline:
                 return False
-            # Each look at the pixels hides the overlay for a moment: not too often.
+            # Each look costs a capture, and often OCR: not too often.
             time.sleep(0.1 if "window" in expect else 0.4)
         return None
 
     def _shows(
         self, expect: dict[str, Any], before: Any, region: tuple[int, int, int, int] | None,
-        hide: Callable[[Any], Any],
+        hide: Callable[[Any], Any], clean: bool = False,
     ) -> bool:
         if "window" in expect:
             focused = self._focused_window() or {}
             wanted = expect["window"].strip().lower()
             return any(wanted in value.lower() for value in focused.values())
-        frame = self._grab_clean()
+        frame = self._grab(clean)
         if region is None:
-            diff = effect(hide(before), hide(frame))
+            old, new = self._without_marks(before, frame)
+            diff = effect(hide(old), hide(new))
             if "change" in expect or diff is None:
                 return diff is not None
             x, y, w, h = view_box(diff["bbox"], frame.size)  # only read what is new
@@ -917,7 +975,7 @@ class BlueCursorDaemon:
             return {"ok": False, "error": problem}
         space = self._caller_space(step)
         needs_frame = "change" in expect or ("text" in expect and "region" not in expect)
-        before = self._grab_clean() if needs_frame else None
+        before = self._grab() if needs_frame else None
         if step.get("cmd"):
             res = self._dispatch_unlocked(step)
         else:
@@ -1088,10 +1146,8 @@ class BlueCursorDaemon:
                 steps = req.get("steps") or []
                 silent = bool(req.get("silent", False))
                 instant = bool(req.get("instant", False))
-                # Only close a session this batch opened itself.
-                auto_session = (
-                    bool(req.get("auto_session", False)) and not silent and not self.overlay.state.active
-                )
+                # Only let go of a session this batch opened itself.
+                auto_session = self._batch_opens_session(req)
                 failure: dict[str, Any] = {}
                 results: list[dict[str, Any]] = []
                 if auto_session:
@@ -1132,7 +1188,7 @@ class BlueCursorDaemon:
                     self._observing = None
                 finally:
                     if auto_session:
-                        results.append(self._dispatch_unlocked({"cmd": "stop"}))
+                        self._end_session(keep_overlay=True)
                 reply = {"ok": not failure, **failure, "results": results}
                 if observed is not None:
                     reply["observed"] = localize(observed, self._caller_space(req))

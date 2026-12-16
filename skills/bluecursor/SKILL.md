@@ -14,7 +14,7 @@ The user keeps their keyboard and mouse while you act, and Esc stops you. So the
 1. Look once: `bluecursor_screenshot`, or `bluecursor_context` (window, selection, clipboard, UI elements, memorized hints; `ocr: true` reads the text too but takes seconds).
 2. Act, preferring the most exact target: `click_ui` (accessibility widget), then `click_text` (OCR), then `click` with coordinates.
 3. Read `observed` in the reply instead of taking another screenshot (see below). Look again only if it does not show what you expected.
-4. `bluecursor_stop` when done, also after a failure. Then tell the user exactly, in Turkish: "İşlemi bitirdim. Kontrolü geri sana verdim." or in any other language, translated from: "I'm done. You have control again." If the task failed, say what failed first.
+4. `bluecursor_stop` when done, also after a failure (the cursor otherwise stays until two minutes of silence). Then tell the user exactly, in Turkish: "İşlemi bitirdim. Kontrolü geri sana verdim." or in any other language, translated from: "I'm done. You have control again." If the task failed, say what failed first.
 
 ## What the reply already tells you
 
@@ -33,6 +33,8 @@ The user keeps their keyboard and mouse while you act, and Esc stops you. So the
 ## Several steps at once
 
 When you know what each step should lead to, use one `bluecursor_batch` with `expect`; it stops at the first step that does not get there.
+
+Do not expect a `text` you just typed where you can already see it (a search query is in the box and the address bar before the results load): wait for something only the next screen has, such as the window title.
 
 ```
 bluecursor_batch {"steps": [
