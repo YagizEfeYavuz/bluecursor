@@ -36,6 +36,7 @@ class FakeLock:
     def __init__(self) -> None:
         self.held = False
         self.fail = False
+        self.grabs = True  # the lock mode; test_no_lock covers the default
 
     def acquire(self, timeout_s: float = 4.0) -> bool:
         self.held = not self.fail
@@ -67,6 +68,7 @@ def make_daemon():
     d._lock = lock
     d._run_on_gtk = lambda fn: fn()
     d._dialog = FakeDialog()
+    d._ask_apps = True  # the opt-in question; test_no_lock covers the default
     d._glide_and_wait = lambda *a, **k: None
 
     state = d.overlay.state

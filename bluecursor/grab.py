@@ -1,8 +1,9 @@
-"""Hold the physical keyboard and pointer (EVIOCGRAB) while an AI session runs.
+"""Listen for Esc while an AI session runs, holding the input too if asked.
 
-Runs as its own process: the kernel drops every grab when the process dies, so a
+With `--watch` (the default for the daemon) devices are only read, so the user
+keeps them. Without it they are held (EVIOCGRAB). Runs as its own process: the kernel drops every grab when the process dies, so a
 crash, a kill or the SIGALRM backstop always gives input back to the user.
-Stdin takes "ping" / "release" lines; stdout reports "locked" / "released".
+Stdin takes "ping" / "release" lines; stdout reports "locked" or "watching", then "released".
 """
 
 from __future__ import annotations
@@ -72,19 +73,23 @@ def run_session(
     clock: Callable[[], float] = time.monotonic,
     scan: Callable[[set], list] | None = None,
     scan_s: float = 1.0,
+    grab: bool = True,
 ) -> str:
-    """Grab `devices` until a release reason occurs; return that reason.
+    """Grab (or only read) `devices` until a release reason occurs; return that reason.
 
     `scan(known_paths)` returns lockable devices that appeared since; they are
     grabbed too, so nothing works while the screen says input is locked.
     """
     devices = list(devices)
     live = {dev.fd: dev for dev in devices}
-    reason = "error" if not live else _grab_idle(devices, key_wait_s, clock)
+    if not live:
+        reason = "error"
+    else:
+        reason = _grab_idle(devices, key_wait_s, clock) if grab else None
     if reason is None:
-        _emit(out, event="locked", devices=len(devices))
+        _emit(out, event="locked" if grab else "watching", devices=len(devices))
         try:
-            reason = _hold(devices, live, cmd_fd, max_s, heartbeat_s, clock, scan, scan_s)
+            reason = _hold(devices, live, cmd_fd, max_s, heartbeat_s, clock, scan, scan_s, grab)
         finally:
             _ungrab_all(devices)
     _emit(out, event="released", reason=reason)
@@ -100,6 +105,7 @@ def _hold(
     clock: Callable[[], float],
     scan: Callable[[set], list] | None,
     scan_s: float,
+    grab: bool,
 ) -> str:
     started = last_ping = last_scan = clock()
     pending: list = []  # appeared, waiting for their keys to be up
@@ -116,10 +122,11 @@ def _hold(
             pending += scan(known)
         for dev in list(pending):
             try:
-                if dev.active_keys():
-                    continue
-                devices.append(dev)  # listed first so it is always ungrabbed
-                dev.grab()
+                if grab:
+                    if dev.active_keys():
+                        continue
+                    devices.append(dev)  # listed first so it is always ungrabbed
+                    dev.grab()
             except OSError:
                 return "error"
             live[dev.fd] = dev
@@ -177,12 +184,14 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--max-s", type=float, default=300.0)
     ap.add_argument("--heartbeat-s", type=float, default=5.0)
+    ap.add_argument("--watch", action="store_true", help="only listen for Esc, never hold input")
     args = ap.parse_args()
     # Backstop: no handler, so a stuck loop dies and the kernel frees the devices.
     signal.alarm(int(args.max_s) + 5)
     scan = _device_scanner()
     run_session(
-        scan(set()), sys.stdin.fileno(), sys.stdout, max_s=args.max_s, heartbeat_s=args.heartbeat_s, scan=scan
+        scan(set()), sys.stdin.fileno(), sys.stdout, max_s=args.max_s, heartbeat_s=args.heartbeat_s,
+        scan=scan, grab=not args.watch,
     )
     return 0
 

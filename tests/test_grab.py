@@ -88,6 +88,13 @@ class TestGrab(unittest.TestCase):
             [{"event": "locked", "devices": 2}, {"event": "released", "reason": "esc"}],
         )
 
+    def test_watching_never_grabs_and_still_hears_esc(self):
+        self.kb.held = [e.KEY_ENTER]  # no need to wait for keys to be up
+        self.kb.push(e.EV_KEY, e.KEY_ESC, 1)
+        self.assertEqual(run_session([self.kb, self.mouse], self.cmd_r, self.out, grab=False), "esc")
+        self.assertEqual((self.kb.grab_calls, self.mouse.grab_calls), (0, 0))
+        self.assertEqual(self.events()[0], {"event": "watching", "devices": 2})
+
     def test_held_key_is_never_grabbed(self):
         self.kb.held = [e.KEY_ENTER]
         reason = run_session([self.kb], self.cmd_r, self.out, key_wait_s=0.05)

@@ -12,7 +12,7 @@ from typing import Any
 
 from . import __version__
 from .atlas import get_atlas_path, load_or_build_atlas, query_atlas
-from .client import BlueCursorClient, detect_caller_profile
+from .client import BlueCursorClient, daemon_mismatch, detect_caller_profile
 from .config import DEFAULT_SCREENSHOT_PATH
 
 TOOLS = [
@@ -138,7 +138,13 @@ TOOLS = [
     },
     {
         "name": "bluecursor_batch",
-        "description": "Run a sequence of BlueCursor steps (each {cmd, ...}) in one call. Stops at the first failed step; screenshot steps come back as images.",
+        "description": (
+            "Run a sequence of BlueCursor steps (each {cmd, ...}) in one call. Stops at the first failed step; "
+            "screenshot steps come back as images and `observed` says what changed overall. A step may carry "
+            "`expect`, checked before the next one runs: {change: true}, {window: name} (focused window) or "
+            "{text: words, region?: 'x,y,w,h'} (without region, only the changed part is read); "
+            "timeout_ms inside it, default 3000, at most 10000."
+        ),
         "inputSchema": {
             "type": "object",
             "required": ["steps"],
@@ -289,7 +295,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "ocr": {"type": "boolean", "default": True, "description": "Extract OCR text lines from active window."},
+                "ocr": {"type": "boolean", "default": False, "description": "Extract OCR text lines from active window (takes seconds)."},
                 "ui": {"type": "boolean", "default": True, "description": "Inspect AT-SPI accessible UI elements."},
                 "clipboard": {"type": "boolean", "default": True, "description": "Read Wayland selection & clipboard."},
                 "screenshot": {"type": "boolean", "default": False, "description": "Also capture and attach active-window PNG with ruler grid."},
@@ -319,6 +325,21 @@ TOOLS = [
 ]
 
 
+# These report what changed on screen; `observe` picks how much.
+OBSERVED_TOOLS = frozenset(
+    f"bluecursor_{name}" for name in ("click", "click_text", "click_ui", "drag", "scroll", "type", "key", "batch")
+)
+_OBSERVE = {
+    "type": "string",
+    "enum": ["auto", "text", "off"],
+    "default": "auto",
+    "description": "Report in `observed` what changed: auto adds an image of the changed part, text does not.",
+}
+for _tool in TOOLS:
+    if _tool["name"] in OBSERVED_TOOLS:
+        _tool["inputSchema"]["properties"]["observe"] = _OBSERVE
+
+
 def _write_msg(msg: dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
     sys.stdout.flush()
@@ -326,6 +347,11 @@ def _write_msg(msg: dict[str, Any]) -> None:
 
 def _image_content(path: Path) -> dict[str, Any]:
     return {"type": "image", "data": base64.b64encode(path.read_bytes()).decode("ascii"), "mimeType": "image/png"}
+
+
+def _view_content(res: dict[str, Any]) -> list[dict[str, Any]]:
+    view = (res.get("observed") or {}).get("view")
+    return [_image_content(Path(view))] if view and Path(view).is_file() else []
 
 
 def _call_tool(
@@ -340,6 +366,8 @@ def _call_tool(
         body = dict(payload)
         # Coordinates from and to this server are pixels of the last screenshot it showed.
         body.setdefault("space", "screenshot")
+        if name in OBSERVED_TOOLS:
+            body.setdefault("observe", "auto")
         body.setdefault("client_id", os.getpid())
         body.setdefault("profile", default_profile)
         if default_label is not None:
@@ -347,6 +375,12 @@ def _call_tool(
         if default_color is not None:
             body.setdefault("color", default_color)
         return client.request(body, timeout=timeout)
+
+    stale = daemon_mismatch(client) if name in OBSERVED_TOOLS else None
+    if stale and any("expect" in step for step in args.get("steps") or []):
+        # It would run every step unchecked while the caller believes it stops.
+        text = json.dumps({"ok": False, "error": stale}, ensure_ascii=False)
+        return {"content": [{"type": "text", "text": text}], "isError": True}
 
     if name == "bluecursor_start":
         res = _send({"cmd": "start", **args})
@@ -419,7 +453,7 @@ def _call_tool(
             shot_path = str(DEFAULT_SCREENSHOT_PATH)
         res = _send({
             "cmd": "context",
-            "ocr": bool(args.get("ocr", True)),
+            "ocr": bool(args.get("ocr", False)),
             "ui": bool(args.get("ui", True)),
             "clipboard": bool(args.get("clipboard", True)),
             "screenshot": shot_path,
@@ -431,11 +465,14 @@ def _call_tool(
         return {"content": ctx_content, "isError": not res.get("ok", False)}
     elif name == "bluecursor_batch":
         res = _send({"cmd": "batch", "auto_session": True, **args}, timeout=180.0)
+        if stale:
+            res["warning"] = stale
         batch_content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
         for step_res in res.get("results") or []:
             shot = Path(str(step_res.get("image") or ""))
             if shot.is_file():
                 batch_content.append(_image_content(shot))
+        batch_content += _view_content(res)
         return {"content": batch_content, "isError": not res.get("ok", False)}
     elif name == "bluecursor_zoom":
         res = _send({"cmd": "zoom", "region": args.get("region")})
@@ -462,8 +499,10 @@ def _call_tool(
     else:
         return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
 
+    if stale:
+        res["warning"] = stale
     return {
-        "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}],
+        "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}, *_view_content(res)],
         "isError": not res.get("ok", False),
     }
 

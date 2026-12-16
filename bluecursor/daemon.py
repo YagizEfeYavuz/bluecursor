@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import functools
 import json
 import math
 import os
@@ -31,17 +32,19 @@ from .config import (
     detect_compositor_backend,
     resolve_ai_theme,
 )
+from . import __version__
 from .approval_dialog import ApprovalDialog
 from .context import collect_context
 from .coords import ShotSpace, localize
 from .hyprland_bridge import HyprlandBridge
 from .i18n import t
 from .input_driver import InputDriver
-from .input_lock import InputLock, default_spawn
+from .input_lock import IDLE_RELEASE_SEC, WATCH_IDLE_SEC, InputLock, default_spawn
 from .kwin_bridge import KWinBridge, capture_screen_image, capture_screenshot
 from .locator import find_text_targets, find_ui_elements, launch_application
 from .overlay import OverlayManager
 from .permissions import AppPermissions, active_app, app_at
+from .watch import blank, effect, ruled, view_box, wait_until_still
 
 
 def _adaptive_duration_ms(
@@ -81,6 +84,11 @@ LOCKING_CMDS = frozenset({
     "start", "move", "hover", "click", "double_click", "right_click", "middle_click",
     "drag", "scroll", "type", "key", "keydown", "keyup", "click_text", "click_ui",
 })
+# Commands whose reply can say what changed on screen (`observe`: "auto" or "text").
+OBSERVED_CMDS = frozenset({
+    "click", "double_click", "right_click", "middle_click", "click_text", "click_ui",
+    "drag", "scroll", "type", "key",
+})
 # Still answered after the user pressed Esc.
 ALLOWED_WHEN_INTERRUPTED = READONLY_CMDS | {"stop", "unlock", "shutdown"}
 INTERRUPT_BLOCK_SEC = 30.0
@@ -94,6 +102,43 @@ def lock_hint(profile: str, label: str) -> str:
 
 # A batch step runs as whoever sent the batch.
 BATCH_INHERITED = ("profile", "label", "color", "space", "client_id")
+
+
+EXPECT_DEFAULT_MS = 3000
+EXPECT_MAX_MS = 10000
+
+
+def _ancestors(pid: Any) -> set[int]:
+    """`pid` and the processes above it, short of init."""
+    found: set[int] = set()
+    try:
+        current = int(pid or 0)
+        while current > 1 and current not in found:
+            found.add(current)
+            status = Path(f"/proc/{current}/status").read_text(encoding="utf-8", errors="ignore")
+            current = int(status.split("\nPPid:")[1].split()[0])
+    except (OSError, ValueError, IndexError):
+        pass
+    return found
+
+
+def _expect_problem(expect: Any) -> str | None:
+    """Why a batch step's `expect` cannot be checked, or None."""
+    if isinstance(expect, dict) and set(expect) <= {"change", "window", "text", "region", "timeout_ms"}:
+        try:  # both are read after the input is sent: reject them before
+            int(expect.get("timeout_ms", 0))
+            if "region" in expect:
+                ShotSpace().region_to_desktop(expect["region"])
+        except (TypeError, ValueError):
+            wanted = []
+        else:
+            wanted = [k for k in ("change", "window", "text") if k in expect]
+        if len(wanted) == 1 and (wanted[0] == "text" or "region" not in expect):
+            value = expect[wanted[0]]
+            if value is True if wanted[0] == "change" else isinstance(value, str) and value.strip():
+                return None
+    return ('bad expect: give one of {"change": true}, {"window": "name"} or '
+            '{"text": "words", "region": "x,y,w,h"}, with an optional timeout_ms')
 
 
 def _step_failed(cmd: str, res: dict[str, Any]) -> bool:
@@ -266,17 +311,24 @@ class BlueCursorDaemon:
         self._action_lock = threading.Lock()
         self._lease = MultiAILease()
         self._clock = time.monotonic
-        self._lock = InputLock(default_spawn, self._on_lock_released)
+        # Keyboard and mouse stay with the user unless BLUECURSOR_LOCK=1; Esc is heard either way.
+        grabs = os.environ.get("BLUECURSOR_LOCK", "").strip() == "1"
+        self._lock = InputLock(
+            functools.partial(default_spawn, grabs), self._on_lock_released,
+            idle_s=IDLE_RELEASE_SEC if grabs else WATCH_IDLE_SEC, grabs=grabs,
+        )
         self._interrupted_until = 0.0
         self._held_keys: set[str] = set()
         self._lock_shown = False  # the sign currently says input is locked
         self._permissions = AppPermissions()
+        self._ask_apps = os.environ.get("BLUECURSOR_ASK", "").strip() == "1"  # ask before each app
         self._dialog = ApprovalDialog()
         self._awaiting_approval = False
         self._esc_count = 0
         self._cmd_epoch = threading.local()  # Esc presses seen when this command arrived
         self._keys_lock = threading.RLock()  # an input call and Esc's key release take turns
         self._spaces: dict[str, ShotSpace] = {}  # per MCP client: its last screenshot
+        self._observing: dict[str, Any] | None = None  # the "before" of the action under way
         self._stop_event = threading.Event()
         self._server_sock: socket.socket | None = None
 
@@ -304,7 +356,11 @@ class BlueCursorDaemon:
 
     def _show_lock_state(self, locked: bool) -> None:
         th = self.overlay.state.theme
-        self._set_hint(lock_hint(th.name, th.label) if locked else t("lock_failed"))
+        if self._lock.grabs:
+            text = lock_hint(th.name, th.label) if locked else t("lock_failed")
+        else:
+            text = t("watch_hint", label=th.label) if locked else t("watch_failed")
+        self._set_hint(text)
         self._lock_shown = locked
 
     def _release_held_keys(self) -> None:
@@ -357,7 +413,7 @@ class BlueCursorDaemon:
             self._lock_shown = False
             self._release_held_keys()
             if self.overlay.state.active:
-                self._set_hint(t("lock_paused"))
+                self._set_hint(t("lock_paused" if self._lock.grabs else "watch_failed"))
         return True  # keep the GLib timer
 
     def _on_user_cursor(self, x: float, y: float) -> None:
@@ -621,21 +677,33 @@ class BlueCursorDaemon:
             key = str(req.get("client_id") or self._caller_identity(req)[0])
             req = self._to_desktop(cmd, req, self._spaces.get(key, ShotSpace()))
         with self._lock.busy():
+            before = self._look_before(req) if cmd in OBSERVED_CMDS else None
+            if before is not None:
+                self._observing = before
             res = self._run_cmd(req)
+            if before is not None and res.get("ok"):
+                seen = self._look_after(req, before)
+                if seen is not None:
+                    res["observed"] = seen
+            if before is not None:
+                self._observing = None
         if key is not None:
             res = self._to_caller(cmd, req, key, res)
         if cmd in LOCKING_CMDS:
             if self._interrupted():
                 self._lock.release()
                 return _interrupt_result()
-            res["input_locked"] = self._lock.held
+            res["input_locked"] = self._lock.grabs and self._lock.held
         return res
 
     def _refuse_app(self, req: dict[str, Any], *points: tuple[float, float]) -> dict[str, Any] | None:
         """None if the user allows the app(s) this input would reach, else the refusal.
 
         With points, the windows under them; without, the focused window.
+        Only asks with BLUECURSOR_ASK=1.
         """
+        if not self._ask_apps:
+            return None
 
         def targets() -> list[str | None]:
             windows = self.kwin.list_windows()
@@ -675,8 +743,195 @@ class BlueCursorDaemon:
             self._lease.acquire(*self._caller_identity(req), wait_ms=0)
             if allowed:
                 self._show_lock_state(self._lock.acquire())
+                self._retake_before()
             else:
                 self._set_hint(t("lock_free"))  # refused: input stays free
+
+    def _caller_space(self, req: dict[str, Any]) -> ShotSpace:
+        if req.get("space") != "screenshot":
+            return ShotSpace()
+        return self._spaces.get(str(req.get("client_id") or self._caller_identity(req)[0]), ShotSpace())
+
+    def _grab_clean(self) -> Any:
+        """One frame of the desktop without our overlay in it."""
+        hide = self.overlay.state.active
+        if hide:
+            self._run_on_gtk(lambda: self.overlay.set_screenshot_hidden(True))
+            time.sleep(0.045)
+        try:
+            return capture_screen_image()
+        finally:
+            if hide:
+                self._run_on_gtk(lambda: self.overlay.set_screenshot_hidden(False))
+
+    def _focused_window(self) -> dict[str, str] | None:
+        for w in self.kwin.list_windows():
+            if w.get("active"):
+                return {"cls": str(w.get("cls") or ""), "caption": str(w.get("caption") or "")}
+        return None
+
+    def _hider(self, req: dict[str, Any]) -> Callable[[Any], Any]:
+        """Paint out the window the calling agent runs in: its spinner is not our doing.
+
+        Not when that window has the focus, since then it is what the agent works on.
+        """
+        pids = _ancestors(req.get("client_id"))
+        windows = [w for w in self.kwin.list_windows() if not w.get("minimized")]
+        own = [w for w in windows if w.get("pid") in pids]
+        if not own or any(w.get("active") for w in own):
+            return lambda frame: frame
+
+        def box(w: dict[str, Any]) -> tuple[int, int, int, int]:
+            return (int(w["x"]) - self.driver.screen_origin_x, int(w["y"]) - self.driver.screen_origin_y,
+                    int(w["w"]), int(w["h"]))
+
+        boxes = [box(w) for w in own]
+        keep = next((box(w) for w in windows if w.get("active")), None)
+        return lambda frame: blank(frame, boxes, keep)
+
+    def _retake_before(self) -> None:
+        """The user had control during a question: what moved then is not our doing."""
+        before = self._observing
+        if before is None or "frame" not in before:
+            return
+        try:  # let the dialog leave the screen first
+            wait_until_still(
+                capture_screen_image, clock=self._clock, sleep=time.sleep,
+                interrupted=self._interrupted, react_s=0.3,
+            )
+            before.update(window=self._focused_window(), frame=self._grab_clean())
+        except Exception as exc:
+            before["error"] = str(exc)
+
+    def _look_before(self, req: dict[str, Any]) -> dict[str, Any] | None:
+        """What `_look_after` compares against; None if the caller did not ask."""
+        if req.get("observe") not in ("auto", "text"):
+            return None
+        try:
+            return {"window": self._focused_window(), "frame": self._grab_clean()}
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def _look_after(self, req: dict[str, Any], before: dict[str, Any]) -> dict[str, Any] | None:
+        """What changed, in desktop pixels; None if the user took control back.
+
+        The input has already been sent, so a failure here is reported, not raised.
+        """
+        if "error" in before:
+            return {"error": before["error"]}
+        started = self._clock()
+        try:
+            hide = self._hider(req)
+            settled = wait_until_still(
+                lambda: hide(capture_screen_image()),
+                clock=self._clock, sleep=time.sleep, interrupted=self._interrupted,
+            )
+            if settled is None:
+                return None
+            frame = self._grab_clean()
+            diff = effect(hide(before["frame"]), hide(frame))
+            seen: dict[str, Any] = {
+                "changed": diff is not None,
+                "settled": settled,
+                "waited_ms": round((self._clock() - started) * 1000),
+            }
+            window = self._focused_window()
+            if window and window != before["window"]:
+                seen["window"] = window
+            if diff is not None:
+                x, y, w, h = diff["bbox"]
+                seen["bbox"] = [self.driver.screen_origin_x + x, self.driver.screen_origin_y + y, w, h]
+                seen["percent"] = diff["percent"]
+                if req["observe"] == "auto":
+                    seen["view"] = self._save_view(req, frame, diff["bbox"])
+            return seen
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def _save_view(self, req: dict[str, Any], frame: Any, bbox: list[int]) -> str:
+        """The changed part, with rulers in the caller's screenshot pixels."""
+        x, y, w, h = view_box(bbox, frame.size)
+        space = self._caller_space(req)
+        crop = frame.crop((x, y, x + w, y + h))
+        if abs(space.scale - 1.0) > 0.01:
+            crop = crop.resize((round(w * space.scale), round(h * space.scale)))
+        left, top = space.to_image(self.driver.screen_origin_x + x, self.driver.screen_origin_y + y)
+        path = RUNTIME_DIR / f"observed-{int(req.get('client_id') or 0)}.png"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        ruled(crop, round(left), round(top)).save(path, compress_level=1)
+        return str(path)
+
+    def _expectation_met(
+        self, expect: dict[str, Any], before: Any, space: ShotSpace, req: dict[str, Any]
+    ) -> bool | None:
+        """Wait for `expect`, then for the screen to stop moving. None if interrupted."""
+        timeout_ms = min(EXPECT_MAX_MS, int(expect.get("timeout_ms", EXPECT_DEFAULT_MS)))
+        deadline = self._clock() + timeout_ms / 1000.0
+        region = space.region_to_desktop(expect["region"]) if "region" in expect else None
+        while not self._interrupted():
+            hide = self._hider(req)
+            if self._shows(expect, before, region, hide):
+                still = wait_until_still(
+                    lambda: hide(capture_screen_image()), clock=self._clock, sleep=time.sleep,
+                    interrupted=self._interrupted, react_s=0.0,
+                )
+                return None if still is None else True
+            if self._clock() >= deadline:
+                return False
+            # Each look at the pixels hides the overlay for a moment: not too often.
+            time.sleep(0.1 if "window" in expect else 0.4)
+        return None
+
+    def _shows(
+        self, expect: dict[str, Any], before: Any, region: tuple[int, int, int, int] | None,
+        hide: Callable[[Any], Any],
+    ) -> bool:
+        if "window" in expect:
+            focused = self._focused_window() or {}
+            wanted = expect["window"].strip().lower()
+            return any(wanted in value.lower() for value in focused.values())
+        frame = self._grab_clean()
+        if region is None:
+            diff = effect(hide(before), hide(frame))
+            if "change" in expect or diff is None:
+                return diff is not None
+            x, y, w, h = view_box(diff["bbox"], frame.size)  # only read what is new
+        else:
+            x, y = region[0] - self.driver.screen_origin_x, region[1] - self.driver.screen_origin_y
+            w, h = region[2], region[3]
+        ocr = find_text_targets(
+            frame.crop((x, y, x + w, y + h)), query=expect["text"],
+            offset_x=self.driver.screen_origin_x + x, offset_y=self.driver.screen_origin_y + y,
+        )
+        if not ocr.get("ok"):
+            raise RuntimeError(ocr.get("error") or "OCR failed")
+        return bool(ocr.get("matches"))
+
+    def _run_step(self, step: dict[str, Any]) -> dict[str, Any]:
+        """One batch step and, if it has one, its expectation."""
+        expect = step.pop("expect", None)
+        if expect is None:
+            return self._dispatch_unlocked(step)
+        problem = _expect_problem(expect)
+        if problem:
+            return {"ok": False, "error": problem}
+        space = self._caller_space(step)
+        needs_frame = "change" in expect or ("text" in expect and "region" not in expect)
+        before = self._grab_clean() if needs_frame else None
+        if step.get("cmd"):
+            res = self._dispatch_unlocked(step)
+        else:
+            time.sleep(float(step.get("wait_ms", 0)) / 1000.0)
+            res = {"ok": True}
+        if _step_failed(str(step.get("cmd", "")), res):
+            return res
+        met = self._expectation_met(expect, before, space, step)
+        if met is None:
+            return _interrupt_result()
+        if not met:
+            error = f"expectation not met: {json.dumps(expect, ensure_ascii=False)}"
+            return {**res, "ok": False, "error": error}
+        return res
 
     def _to_desktop(self, cmd: str, req: dict[str, Any], space: ShotSpace) -> dict[str, Any]:
         out = dict(req)
@@ -841,14 +1096,17 @@ class BlueCursorDaemon:
                 results: list[dict[str, Any]] = []
                 if auto_session:
                     results.append(self._dispatch_unlocked({"cmd": "start"}))
+                observed: dict[str, Any] | None = None
                 try:
+                    before = self._observing = self._look_before(req)
                     for index, item in enumerate(steps):
                         try:
-                            if "wait_ms" in item and "cmd" not in item:
+                            if "wait_ms" in item and "cmd" not in item and "expect" not in item:
                                 time.sleep(float(item["wait_ms"]) / 1000.0)
                                 res = {"ok": True, "waited_ms": item["wait_ms"]}
                             else:
                                 step = dict(item)
+                                step.pop("observe", None)  # the batch looks once, as a whole
                                 for key in BATCH_INHERITED:
                                     if key in req:
                                         step.setdefault(key, req[key])
@@ -858,7 +1116,7 @@ class BlueCursorDaemon:
                                     step.setdefault("instant", True)
                                 if step.get("cmd") == "screenshot" and not step.get("path"):
                                     step["path"] = str(RUNTIME_DIR / f"batch-{index}.png")
-                                res = self._dispatch_unlocked(step)
+                                res = self._run_step(step)
                         except Exception as exc:
                             res = {"ok": False, "error": str(exc)}
                         results.append(res)
@@ -869,16 +1127,25 @@ class BlueCursorDaemon:
                                 "error": res.get("error") or f"step {index} failed",
                             }
                             break
+                    if before is not None and not self._interrupted():
+                        observed = self._look_after(req, before)
+                    self._observing = None
                 finally:
                     if auto_session:
                         results.append(self._dispatch_unlocked({"cmd": "stop"}))
-                return {"ok": not failure, **failure, "results": results}
+                reply = {"ok": not failure, **failure, "results": results}
+                if observed is not None:
+                    reply["observed"] = localize(observed, self._caller_space(req))
+                return reply
 
             if cmd == "status":
                 self.driver.refresh_geometry()
                 cur_user = self._fresh_user_cursor()
                 return {
                     "ok": True,
+                    "version": __version__,
+                    "locks_input": self._lock.grabs,
+                    "asks_apps": self._ask_apps,
                     "active": self.overlay.state.active,
                     "backend": getattr(self.kwin, "backend_name", "kwin"),
                     "profile": self.overlay.state.theme.name,
@@ -1096,7 +1363,11 @@ class BlueCursorDaemon:
                     return self._inject(lambda: self.driver.type_text(text, paste_mode=True))
                 res: dict[str, Any] = {"ok": True}
                 typed = 0
+                target = active_app(self.kwin.list_windows())
                 for i in range(0, max(len(text), 1), TYPE_CHUNK):
+                    # The user keeps the mouse: do not go on typing into another window.
+                    if i and active_app(self.kwin.list_windows()) != target:
+                        return {"ok": False, "error": t("focus_moved"), "typed": typed}
                     chunk = text[i : i + TYPE_CHUNK]
                     res = self._inject(lambda: self.driver.type_text(chunk, paste_mode=False))
                     if not res.get("ok"):

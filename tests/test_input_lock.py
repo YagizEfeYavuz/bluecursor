@@ -100,6 +100,12 @@ class TestInputLock(unittest.TestCase):
         self.assertFalse(lock.held)
         self.assertEqual(self.seen, [])
 
+    def test_a_watching_helper_counts_as_running(self):
+        lock = InputLock(lambda: FakeProc({"event": "watching", "devices": 2}), self.seen.append, grabs=False)
+        self.assertTrue(lock.acquire())
+        self.assertTrue(lock.held)
+        lock.release()
+
     def test_spawn_failure_returns_false(self):
         def broken():
             raise OSError("no python")

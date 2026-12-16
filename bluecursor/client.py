@@ -13,7 +13,9 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .atlas import build_full_atlas, get_atlas_path, load_or_build_atlas, merge_window_landmarks, query_atlas, save_atlas
+from .i18n import t
 from .config import (
     DEFAULT_SCREENSHOT_PATH,
     PID_PATH,
@@ -57,6 +59,20 @@ def detect_caller_profile() -> str:
             return "antigravity"
         pid = ppid
     return "antigravity"
+
+
+def daemon_mismatch(client: Any) -> str | None:
+    """What is running, if the daemon is not this version; None if it is.
+
+    The daemon outlives an upgrade, and an old one silently ignores new request keys.
+    """
+    if client.__dict__.get("_daemon_current"):
+        return None
+    running = client.request({"cmd": "status"}, timeout=5.0).get("version")
+    if running == __version__:
+        client._daemon_current = True
+        return None
+    return t("stale_daemon", running=running or "< 1.1.0", version=__version__)
 
 
 class BlueCursorClient:
@@ -525,6 +541,9 @@ def main(argv: list[str] | None = None) -> int:
         actions = json.loads(raw_text)
         if not isinstance(actions, list):
             raise ValueError("batch expects a JSON array of action objects")
+        if any("expect" in step for step in actions) and (stale := daemon_mismatch(client)):
+            print(json.dumps({"ok": False, "error": stale}, ensure_ascii=False))
+            return 1
         res = _req(
             {
                 "cmd": "batch",

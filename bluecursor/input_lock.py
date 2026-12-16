@@ -1,4 +1,4 @@
-"""Daemon side of the input lock: drives the `bluecursor.grab` helper process."""
+"""Daemon side of the Esc watcher and optional input lock: drives `bluecursor.grab`."""
 
 from __future__ import annotations
 
@@ -14,17 +14,21 @@ from typing import Any, Callable, Iterator
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 IDLE_RELEASE_SEC = 30.0
+# Watching holds nothing, so Esc stays heard through long pauses and has no time cap.
+WATCH_IDLE_SEC = 300.0
+WATCH_MAX_S = 86400
 # Reasons the daemon has to react to; "command"/"eof" are our own doing.
 CALLBACK_REASONS = frozenset({"esc", "max", "heartbeat"})
 
 
-def default_spawn() -> subprocess.Popen:
+def default_spawn(grab: bool) -> subprocess.Popen:
     env = os.environ.copy()
     env["PYTHONPATH"] = f"{PROJECT_ROOT}:{env.get('PYTHONPATH', '')}".rstrip(":")
     cmd = [sys.executable, "-m", "bluecursor.grab"]
-    max_s = env.get("BLUECURSOR_LOCK_MAX_S")
-    if max_s:
-        cmd += ["--max-s", max_s]
+    if not grab:
+        cmd += ["--watch", "--max-s", str(WATCH_MAX_S)]
+    elif env.get("BLUECURSOR_LOCK_MAX_S"):
+        cmd += ["--max-s", env["BLUECURSOR_LOCK_MAX_S"]]
     return subprocess.Popen(
         cmd,
         cwd=str(PROJECT_ROOT),
@@ -43,7 +47,9 @@ class InputLock:
         on_released: Callable[[str], None],
         idle_s: float = IDLE_RELEASE_SEC,
         clock: Callable[[], float] = time.monotonic,
+        grabs: bool = True,
     ) -> None:
+        self.grabs = grabs  # False: the helper only listens for Esc
         self._spawn = spawn
         self._on_released = on_released
         self._idle_s = idle_s
@@ -130,7 +136,7 @@ class InputLock:
                 finally:
                     with self._mutex:
                         if proc is self._proc:
-                            self._held = event.get("event") == "locked"
+                            self._held = event.get("event") in ("locked", "watching")
                     answered.set()
         finally:
             with self._mutex:

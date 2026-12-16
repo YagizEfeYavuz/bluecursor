@@ -302,6 +302,7 @@ class HyprlandBridge:
             out.append({
                 "caption": str(c.get("title") or c.get("initialTitle") or ""),
                 "cls": cls,
+                "pid": int(c.get("pid") or 0),
                 "x": x,
                 "y": y,
                 "w": w,

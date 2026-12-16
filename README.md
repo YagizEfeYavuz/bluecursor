@@ -2,13 +2,15 @@
 
 [Türkçe](README.tr.md)
 
-Computer use for AI agents on Linux Wayland. An agent (Claude, Codex, Antigravity, ...) sees your screen and works with a **second, visible cursor** inside a **neon frame**, while your own keyboard and mouse are locked. Press **Esc** to take control back at any moment.
+Computer use for AI agents on Linux Wayland. An agent (Claude, Codex, Antigravity, ...) sees your screen and works with a **second, visible cursor** inside a **neon frame**, while you keep your own keyboard and mouse. Press **Esc** to stop it at any moment.
 
 ## Features
 
-- **Input lock with a way out.** Keyboard, mouse and touchpad are held while the agent acts. Esc releases them; so do 30 seconds of idleness, a 5 minute hard limit, or the lock process dying.
-- **Per-app permission.** The first time an agent touches an app, you are asked on screen.
+- **Esc stops it.** You keep your keyboard and mouse; pressing Esc ends what the agent is doing and refuses it for 30 seconds.
+- **Optional input lock.** With `BLUECURSOR_LOCK=1`, keyboard, mouse and touchpad are held while the agent acts. Esc releases them; so do 30 seconds of idleness, a 5 minute hard limit, or the lock process dying.
+- **Optional per-app permission.** With `BLUECURSOR_ASK=1`, you are asked on screen the first time an agent touches an app.
 - **Precise targets.** Accessibility widgets, OCR text, or screenshot pixel coordinates, plus zoom and batched steps.
+- **Actions report back.** A click or keystroke waits for the screen to settle and says what changed, with an image of just that part; batched steps can state what they expect and stop if it does not happen.
 - **Visible by design.** Its own cursor and frame, coloured per agent.
 - **MCP server and CLI.** `bluecursor-mcp` speaks MCP over stdio; `bluecursor` does the same from a shell.
 - **English and Turkish** messages, following your locale (`BLUECURSOR_LANG=en|tr` to override).
@@ -18,7 +20,7 @@ Computer use for AI agents on Linux Wayland. An agent (Claude, Codex, Antigravit
 | Desktop | State |
 |---|---|
 | Hyprland | Developed and tested here (one monitor, no scaling) |
-| KDE Plasma 6 | Supported in code, not re-tested since the input lock was added |
+| KDE Plasma 6 | Supported in code, not re-tested since the input lock was added; change reports, `expect` and the 1.1.0 defaults were tried on Hyprland only |
 
 Multiple monitors and display scaling are not handled yet.
 
@@ -49,15 +51,29 @@ mkdir -p ~/.local/bin
 ln -s "$PWD"/bin/bluecursor "$PWD"/bin/bluecursor-daemon "$PWD"/bin/bluecursor-mcp "$PWD"/bin/bluecursor-setup ~/.local/bin/
 ```
 
-### Input lock permission
+### Permission for Esc
 
-The lock reads `/dev/input/event*`, which needs the `input` group (log out and in afterwards):
+To hear Esc, BlueCursor reads `/dev/input/event*`, which needs the `input` group (log out and in afterwards):
 
 ```bash
 sudo usermod -aG input "$USER"
 ```
 
-Be aware that this group lets **any** program you run read your keystrokes. Without it BlueCursor still works, but your input is not locked (`input_locked: false`).
+Be aware that this group lets **any** program you run read your keystrokes. Without it BlueCursor still works, but **Esc cannot stop it** and the screen says so.
+
+### Safety defaults
+
+Since 1.1.0 an agent can click and type in any app without asking, and your input is not locked. To get either back, set the variable for the background daemon and restart it:
+
+```bash
+BLUECURSOR_LOCK=1 BLUECURSOR_ASK=1 bluecursor daemon restart
+```
+
+The daemon takes these from whatever starts it, so put them in your session environment to keep them.
+
+### Upgrading
+
+The background daemon keeps running across upgrades. Restart it, and your agent session: `bluecursor daemon restart`.
 
 ## Connect your agent
 
@@ -83,10 +99,10 @@ From a source checkout the folder is `skills/bluecursor`. For Codex and other ag
 
 ## Command line
 
-> `bluecursor start` locks your keyboard and mouse. Esc unlocks.
+> Esc ends a session started with `bluecursor start`.
 
 ```bash
-bluecursor start                    # frame, AI cursor, lock
+bluecursor start                    # frame, AI cursor, Esc watch
 bluecursor screenshot /tmp/scr.png
 bluecursor click 680 380
 bluecursor right-click 680 380
@@ -95,7 +111,7 @@ bluecursor drag 200 200 500 400
 bluecursor scroll 680 380 --down 3
 bluecursor type "Hello world!"
 bluecursor key "ctrl+l"
-bluecursor stop                     # hide and unlock
+bluecursor stop                     # hide and end
 ```
 
 `bluecursor --help` lists the rest.
