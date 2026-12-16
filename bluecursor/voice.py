@@ -43,6 +43,13 @@ _STATUS = {
 }
 
 
+MODEL_SIZES = ("tiny", "base", "small", "medium", "large")
+
+
+def _rank(name: str) -> int:
+    return max((i for i, size in enumerate(MODEL_SIZES) if size in name), default=-1)
+
+
 def short(text: str, limit: int = HINT_CHARS) -> str:
     line = next((part.strip() for part in text.splitlines() if part.strip()), "")
     return line if len(line) <= limit else line[: limit - 1] + "…"
@@ -95,7 +102,12 @@ class Transcriber:
         chosen = os.environ.get("BLUECURSOR_WHISPER_MODEL")
         if chosen:
             return Path(chosen) if Path(chosen).is_file() else None
-        return next(iter(sorted(MODEL_DIR.glob("ggml-*.bin"))), None)
+        # The largest usable one; `.en` models only know English.
+        found = [p for p in MODEL_DIR.glob("ggml-*.bin") if self.spoken() == "en" or ".en" not in p.name]
+        return max(found, key=lambda p: (p.stat().st_size, _rank(p.name)), default=None)
+
+    def spoken(self) -> str:
+        return os.environ.get("BLUECURSOR_VOICE_LANG") or language()
 
     def missing(self) -> str | None:
         if not shutil.which("whisper-cli"):
@@ -103,9 +115,8 @@ class Transcriber:
         return None if self.model() else f"model: {MODEL_DIR}/ggml-*.bin"
 
     def __call__(self, path: Path) -> str:
-        spoken = os.environ.get("BLUECURSOR_VOICE_LANG") or language()
         done = subprocess.run(
-            ["whisper-cli", "-m", str(self.model()), "-f", str(path), "-l", spoken, "-nt", "-np"],
+            ["whisper-cli", "-m", str(self.model()), "-f", str(path), "-l", self.spoken(), "-nt", "-np"],
             capture_output=True, text=True, timeout=120, check=True,
         )
         return clean_transcript(done.stdout)

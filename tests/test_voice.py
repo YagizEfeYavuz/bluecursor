@@ -214,6 +214,26 @@ class TestTranscriber(unittest.TestCase):
             self.assertEqual(voice_mod.clean_transcript(heard), meant)
 
 
+class TestModelChoice(unittest.TestCase):
+    def pick(self, files, spoken):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in files:
+                (Path(tmp) / name).touch()
+            env = {"BLUECURSOR_VOICE_LANG": spoken, "BLUECURSOR_WHISPER_MODEL": ""}
+            with mock.patch.object(voice_mod, "MODEL_DIR", Path(tmp)), mock.patch.dict(voice_mod.os.environ, env):
+                model = voice_mod.Transcriber().model()
+        return model and model.name
+
+    def test_an_english_only_model_is_not_used_for_other_languages(self):
+        files = ("ggml-base.en.bin", "ggml-small.bin")
+        self.assertEqual(self.pick(files, "tr"), "ggml-small.bin")
+        self.assertIsNone(self.pick(files[:1], "tr"))
+        self.assertEqual(self.pick(files[:1], "en"), "ggml-base.en.bin")
+
+    def test_the_most_capable_of_several_is_used(self):
+        self.assertEqual(self.pick(("ggml-base.bin", "ggml-small.bin", "ggml-tiny.bin"), "tr"), "ggml-small.bin")
+
+
 class TestClaudeAgent(unittest.TestCase):
     def test_a_cancel_that_came_while_starting_still_stops_it(self):
         cancelled = threading.Event()
