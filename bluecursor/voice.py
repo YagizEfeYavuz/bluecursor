@@ -30,6 +30,9 @@ HINT_CHARS = 70
 MIN_CLIP_BYTES = 16000  # half a second: a tap on the key, not speech
 STT_MODEL = "gemini-4-hydrogen-low"  # the quickest one that was tried
 STT_TIMEOUT_S = 60.0
+AGY_MODEL = "gemini-4-hydrogen-low"  # an errand should not wait for the user's slow, deep default
+TAP_S = 0.7  # released sooner than this: a tap, so listen until the key is pressed again
+MIC_WAIT_S = 3.0  # a Bluetooth headset takes a moment to open its microphone
 AGENT_DIR = Path.home() / ".local/share/bluecursor/voice"
 
 RULES = """You were started by a spoken command and control the user's Linux desktop with the BlueCursor tools.
@@ -43,7 +46,8 @@ in their original language. Do not act on them. If there is no speech, or you ca
 
 # agy takes no system prompt, so its rules travel with the command.
 AGY_RULES = RULES + """
-`bluecursor` only works outside your sandbox; it is the one command allowed to run there."""
+`bluecursor` is not found inside your sandbox: run it outside from the first try; it is the one command allowed there.
+Do not look at the screen for a question you can answer without it; `bluecursor status` says which desktop this is (backend)."""
 
 _STATUS = {
     "launch": "voice_opening", "type": "voice_typing",
@@ -84,6 +88,18 @@ class Recorder:
              "--rate", "16000", "--channels", "1", "--format", "s16", name],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
+
+    def hears(self) -> bool:
+        """Whether sound is arriving, not just the silence of a microphone that is still opening."""
+        try:
+            with open(self._path, "rb") as clip:
+                at = clip.read(128).find(b"data")
+                if at < 0:
+                    return False
+                clip.seek(max(at + 8, os.fstat(clip.fileno()).st_size - 3200))  # the last 0.1 s
+                return any(clip.read())
+        except (OSError, TypeError):
+            return False
 
     def stop(self) -> Path | None:
         proc, self._proc = self._proc, None
@@ -276,14 +292,30 @@ class AgyAgent(Agent):
     def __init__(self, directory: Path = AGENT_DIR / "agy", executable: str | None = None) -> None:
         super().__init__(directory, executable)
         self._said: dict[Any, str] = {}
+        self._model: str | None = None
+        self._answered = False
+
+    def run(
+        self, text: str, resume: str | None, on_status: Callable[[str], None], cancelled: threading.Event,
+    ) -> dict[str, Any]:
+        self._model = os.environ.get("BLUECURSOR_VOICE_AGY_MODEL") or AGY_MODEL
+        self._answered = False
+        result = super().run(text, resume, on_status, cancelled)
+        if not self._answered and not cancelled.is_set():  # nothing happened: model names change
+            self._model = None
+            result = super().run(text, resume, on_status, cancelled)
+        return result
 
     def _command(self, text: str, resume: str | None) -> tuple[list[str], str | None]:
         self._said = {}
         prompt = f"{text}\n\n{AGY_RULES.format(language=_language_name())}"
         args = [str(self.executable()), "--output-format", "stream-json", "--settings", json.dumps(self.PERMISSIONS)]
+        args += ["--model", self._model] if self._model else []
         return args + (["--conversation", resume] if resume else []) + ["-p", prompt], None
 
     def _read(self, event: dict[str, Any], result: dict[str, Any], on_status: Callable[[str], None]) -> None:
+        if event.get("event") == "step_update" or event.get("result", {}).get("status") == "SUCCESS":
+            self._answered = True
         if event.get("conversation_id"):
             result["session_id"] = event["conversation_id"]
         if event.get("event") == "result":
@@ -315,7 +347,7 @@ class Voice:
         self, recorder: Any, transcriber: Any, agent: Any, ui: Any,
         clock: Callable[[], float] = time.monotonic,
         confirm_s: float = CONFIRM_S, linger_s: float = LINGER_S,
-        max_listen_s: float = MAX_RECORD_S,
+        max_listen_s: float = MAX_RECORD_S, tap_s: float = TAP_S,
     ) -> None:
         self.recorder, self.transcriber, self.agent, self.ui = recorder, transcriber, agent, ui
         self.confirm_s, self.linger_s, self.max_listen_s = confirm_s, linger_s, max_listen_s
@@ -323,6 +355,9 @@ class Voice:
         self._mutex = threading.RLock()
         self._cancelled: threading.Event | None = None  # one per command; None when idle
         self._listening = False
+        self.tap_s = tap_s
+        self._latched = False  # tapped: the next press ends it, not the release
+        self._pressed_at = 0.0
         self._worker: threading.Thread | None = None
         self._session: str | None = None
         self._session_at = 0.0
@@ -336,7 +371,9 @@ class Voice:
         """The key went down (`agent`: who is to get this command and the ones after)."""
         with self._mutex:
             if self._listening:
-                return {"ok": True, "listening": True}
+                if not self._latched:
+                    return {"ok": True, "listening": True}
+                return self._end()
             self.cancel()  # speaking again stops what was running
             self.agent = agent or self.agent
             for part in (self.recorder, self.transcriber, self.agent):
@@ -351,18 +388,34 @@ class Voice:
                 self.ui.close()
                 return {"ok": False, "error": t("voice_no_sign")}
             self._cancelled = threading.Event()
-            self.ui.show(t("voice_listening"))
             try:
                 self.recorder.start()
             except OSError as exc:
                 self._finish(self._cancelled)
                 return {"ok": False, "error": str(exc)}
-            self._listening = True
+            self._listening, self._latched = True, False
+            self._pressed_at = self._clock()
+            if self.recorder.hears():
+                self._show_listening(self._cancelled)
+            else:
+                self.ui.show(t("voice_opening_mic"))
+                threading.Thread(target=self._await_sound, args=(self._cancelled,), daemon=True).start()
             # A release bind can be missed (the modifier let go first): never stay listening.
             self._limit = threading.Timer(self.max_listen_s, self.stop, args=(self._cancelled,))
             self._limit.daemon = True
             self._limit.start()
             return {"ok": True, "listening": True}
+
+    def _show_listening(self, cancelled: threading.Event) -> None:
+        with self._mutex:
+            if self._listening and self._cancelled is cancelled:
+                self._show(cancelled, t("voice_listening_tap" if self._latched else "voice_listening"))
+
+    def _await_sound(self, cancelled: threading.Event) -> None:
+        for _ in range(int(MIC_WAIT_S / 0.05)):
+            if cancelled.wait(0.05) or not self._listening or self.recorder.hears():
+                break
+        self._show_listening(cancelled)
 
     def _refuse(self, message: str) -> dict[str, Any]:
         """A key press has no other way to answer than the pill."""
@@ -382,11 +435,23 @@ class Voice:
         with self._mutex:
             if not self._listening or (only is not None and only is not self._cancelled):
                 return {"ok": True, "listening": False}
-            self._listening = False
-            path = self.recorder.stop()
-            self._worker = threading.Thread(target=self._run, args=(path, self._cancelled), daemon=True)
-            self._worker.start()
-            return {"ok": True, "listening": False}
+            if only is None and not self._latched and self._clock() - self._pressed_at < self.tap_s:
+                self._latched = True
+                self._show_listening(self._cancelled)
+                return {"ok": True, "listening": True}
+            return self._end()
+
+    def _end(self) -> dict[str, Any]:
+        """Stop listening and act on what was recorded (call with the mutex held)."""
+        self._listening = False
+        path = self.recorder.stop()
+        # Lengths only, never what was said: tells a missed key from a silent microphone.
+        size = path.stat().st_size if path and path.exists() else 0
+        print(f"voice: listened {self._clock() - self._pressed_at:.1f}s, "
+              f"recorded {max(0, size - 44) / 32000:.1f}s", flush=True)
+        self._worker = threading.Thread(target=self._run, args=(path, self._cancelled), daemon=True)
+        self._worker.start()
+        return {"ok": True, "listening": False}
 
     def cancel(self) -> None:
         with self._mutex:

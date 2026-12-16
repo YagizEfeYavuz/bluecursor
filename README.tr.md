@@ -42,7 +42,7 @@ BLUECURSOR_LOCK=1 BLUECURSOR_ASK=1 bluecursor daemon restart
 
 ## Sesli komut
 
-Bir tuşu basılı tut, ne yapılacağını söyle, bırak. Sesi `agy` yazıya çevirir, metin ekranın üstünde iki saniye görünür (Esc iptal eder), sonra arka planda bir [Claude Code](https://claude.com/claude-code) ya da Antigravity CLI oturumuna "BlueCursor'u başlat" denip komut verilir. Şimdilik yalnız Hyprland.
+Bir tuşu basılı tut, ekranda "Dinliyorum" yazınca ne yapılacağını söyle, bırak (ya da tuşa bir kez basıp konuş, bitince tekrar bas). Sesi `agy` yazıya çevirir, metin ekranın üstünde iki saniye görünür (Esc iptal eder), sonra arka planda bir [Claude Code](https://claude.com/claude-code) ya da Antigravity CLI oturumuna "BlueCursor'u başlat" denip komut verilir. Şimdilik yalnız Hyprland.
 
 Gerekenler: oturum açılmış `agy` ve `pw-record`; işi Claude yapacaksa ayrıca `claude`. Model indirilmez. **Ses kaydın, işi hangi ajan yaparsa yapsın, yazıya çevrilmek için `agy` üzerinden Google'a gider**; bilgisayardaki dosya sonra silinir. Denemede yazıya çevirme yaklaşık 10 saniye sürdü.
 

@@ -5,6 +5,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -22,9 +23,14 @@ class FakeRecorder:
         self.on = False
         self.path = None
         self.problem = None
+        self.sound = threading.Event()
+        self.sound.set()
 
     def missing(self):
         return self.problem
+
+    def hears(self):
+        return self.sound.is_set()
 
     def start(self):
         self.on = True
@@ -96,9 +102,59 @@ def make_voice(**parts):
     recorder, transcriber, agent, ui = FakeRecorder(), FakeTranscriber(), FakeAgent(), FakeUi()
     now = [1000.0]
     v = voice_mod.Voice(
-        recorder, transcriber, agent, ui, clock=lambda: now[0], confirm_s=0.0, linger_s=0.0,
+        recorder, transcriber, agent, ui, clock=lambda: now[0], confirm_s=0.0, linger_s=0.0, **{"tap_s": 0.0, **parts},
     )
     return v, recorder, transcriber, agent, ui, now
+
+
+class TestKeyAndMicrophone(unittest.TestCase):
+    def wait_for(self, check):
+        for _ in range(200):
+            if check():
+                return True
+            time.sleep(0.01)
+        return False
+
+    def test_a_tap_keeps_listening_until_the_key_is_pressed_again(self):
+        v, recorder, _, agent, ui, now = make_voice(tap_s=0.7)
+        v.start()
+        now[0] += 0.2
+        v.stop()
+        self.assertTrue(recorder.on)
+        self.assertEqual(ui.shown[-1], voice_mod.t("voice_listening_tap"))
+        now[0] += 3
+        v.start()
+        v.stop()
+        v.join(5)
+        self.assertFalse(recorder.on)
+        self.assertEqual(len(agent.ran), 1)
+
+    def test_a_held_key_stops_on_release(self):
+        v, recorder, _, agent, _, now = make_voice(tap_s=0.7)
+        v.start()
+        now[0] += 2
+        v.stop()
+        v.join(5)
+        self.assertEqual((recorder.on, len(agent.ran)), (False, 1))
+
+    def test_listening_is_only_said_once_the_microphone_delivers(self):
+        v, recorder, _, _, ui, _ = make_voice()
+        recorder.sound.clear()
+        v.start()
+        self.assertEqual(ui.shown, [voice_mod.t("voice_opening_mic")])
+        recorder.sound.set()
+        self.assertTrue(self.wait_for(lambda: ui.shown[-1] == voice_mod.t("voice_listening")))
+        v.cancel()
+
+    def test_silence_from_an_opening_headset_is_not_sound(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = voice_mod.Recorder(Path(tmp))
+            r._path = Path(tmp) / "x.wav"
+            header = b"RIFF\0\0\0\0WAVEfmt " + b"\x10\0\0\0" + b"\x01\0" * 8 + b"data\0\0\0\0"
+            r._path.write_bytes(header + bytes(6400))
+            self.assertFalse(r.hears())
+            r._path.write_bytes(header + bytes(6400) + b"\x05\x00" * 100)
+            self.assertTrue(r.hears())
 
 
 def say(v):
@@ -286,6 +342,34 @@ class TestAgyAgent(unittest.TestCase):
             res = agent.run("Firefox aç", resume, statuses.append, threading.Event())
         return res, seen, statuses
 
+    def test_a_quick_model_does_the_errand(self):
+        _, seen, _ = self.run_with([{"event": "result", "result": {"status": "SUCCESS", "response": "ok"}}])
+        args = seen["args"]
+        self.assertEqual(args[args.index("--model") + 1], voice_mod.AGY_MODEL)
+
+    def test_a_model_that_is_gone_is_left_out(self):
+        calls = []
+
+        class Proc:
+            pid = 1
+
+            def __init__(self, args, **kw):
+                calls.append(args)
+                self.stdin = None
+                status = "ERROR" if "--model" in args else "SUCCESS"  # what agy does with an unknown model
+                self.stdout = io.StringIO(
+                    json.dumps({"event": "result", "result": {"status": status, "response": "ok"}}) + "\n")
+
+            def wait(self, timeout=None):
+                return 0
+
+            def poll(self):
+                return 0
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(voice_mod.subprocess, "Popen", Proc):
+            res = voice_mod.AgyAgent(Path(tmp), executable="/bin/agy").run("x", None, lambda s: None, threading.Event())
+        self.assertEqual((res["ok"], res["text"], len(calls)), (True, "ok", 2))
+
     def test_only_bluecursor_may_leave_the_sandbox(self):
         _, seen, _ = self.run_with([], resume="abc")
         args = seen["args"]
@@ -400,7 +484,7 @@ class TestDaemonVoice(unittest.TestCase):
         self.claude, self.agy = FakeAgent(), FakeAgent()
         self.agy.profile = "antigravity"
         self.d._voice_agents = {"claude": self.claude, "agy": self.agy}
-        v.confirm_s = v.linger_s = 0.0
+        v.confirm_s = v.linger_s = v.tap_s = 0.0
 
     def send(self, cmd):
         return self.d.handle_command({"cmd": cmd})

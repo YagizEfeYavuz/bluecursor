@@ -101,7 +101,7 @@ From a source checkout the folder is `skills/bluecursor`. For Codex and other ag
 
 ## Voice commands
 
-Hold a key, say what to do, release. `agy` writes down what it hears, the text is shown at the top of the screen for two seconds (Esc cancels), then a headless [Claude Code](https://claude.com/claude-code) or Antigravity CLI run is told to start BlueCursor and do it. Hyprland only so far.
+Hold a key, say what to do once the screen says it is listening, release (or tap the key, speak, and tap again). `agy` writes down what it hears, the text is shown at the top of the screen for two seconds (Esc cancels), then a headless [Claude Code](https://claude.com/claude-code) or Antigravity CLI run is told to start BlueCursor and do it. Hyprland only so far.
 
 You need `agy` (signed in) and `pw-record`, plus `claude` if Claude should do the work. No model is downloaded. **Your recording is sent to Google** through `agy` to be transcribed, whichever agent does the work; the local file is deleted afterwards. Transcribing took about 10 seconds when tried.
 
