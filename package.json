@@ -1,6 +1,6 @@
 {
   "name": "bluecursor",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Computer use for AI agents on Linux Wayland: a second AI cursor, actions that report what changed, Esc to stop",
   "keywords": ["computer-use", "mcp", "wayland", "hyprland", "kde", "ai-agent", "claude", "codex"],
   "license": "(MIT AND GPL-3.0-only)",
