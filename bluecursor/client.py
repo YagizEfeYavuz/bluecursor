@@ -324,6 +324,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     s_vo = sub.add_parser("voice", help="Push-to-talk: bind `start` to a key press and `stop` to its release")
     s_vo.add_argument("action", choices=["start", "stop"])
+    s_vo.add_argument("--agent", choices=["claude", "agy"], help="Who gets the command (default: claude)")
 
     s_dm = sub.add_parser("daemon", help="Manage background daemon")
     s_dm.add_argument("action", choices=("ensure", "stop", "restart"))
@@ -403,7 +404,10 @@ def main(argv: list[str] | None = None) -> int:
     elif args.subcmd == "profiles":
         res = _req({"cmd": "profiles"})
     elif args.subcmd == "voice":
-        res = client.request({"cmd": f"voice_{args.action}"}, timeout=15.0)
+        body = {"cmd": f"voice_{args.action}"}
+        if args.agent:
+            body["agent"] = args.agent
+        res = client.request(body, timeout=15.0)
     elif args.subcmd == "lock":
         res = _req({"cmd": "lock"})
     elif args.subcmd == "unlock":

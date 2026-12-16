@@ -101,9 +101,11 @@ From a source checkout the folder is `skills/bluecursor`. For Codex and other ag
 
 ## Voice commands
 
-Hold a key, say what to do, release. What was heard is shown at the top of the screen for two seconds (Esc cancels), then a headless [Claude Code](https://claude.com/claude-code) run carries it out. Hyprland only so far.
+Hold a key, say what to do, release. `agy` writes down what it hears, the text is shown at the top of the screen for two seconds (Esc cancels), then a headless [Claude Code](https://claude.com/claude-code) or Antigravity CLI run is told to start BlueCursor and do it. Hyprland only so far.
 
-You need `claude` (signed in), `pw-record`, [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (`whisper-cli`) and a `ggml-*.bin` model in `~/.local/share/bluecursor/models/` (or `BLUECURSOR_WHISPER_MODEL`). The audio is transcribed on your machine and deleted. `BLUECURSOR_VOICE_LANG` overrides the spoken language.
+You need `agy` (signed in) and `pw-record`, plus `claude` if Claude should do the work. No model is downloaded. **Your recording is sent to Google** through `agy` to be transcribed, whichever agent does the work; the local file is deleted afterwards. Transcribing took about 10 seconds when tried.
+
+Claude gets the command by default. `bluecursor voice start --agent agy` (or `BLUECURSOR_VOICE_AGENT=agy`) sends it to Antigravity, so two keys can reach two agents.
 
 Bind the key yourself, for example in a Lua config:
 
@@ -119,7 +121,7 @@ bind  = SUPER, Y, exec, bluecursor voice start
 bindr = SUPER, Y, exec, bluecursor voice stop
 ```
 
-The agent started this way has BlueCursor's tools and no shell or file tools. That is not a sandbox: with a mouse and a keyboard it can still open a terminal and type, and it does not ask before doing so. A command soon after the last one (10 minutes) continues the same conversation.
+Claude started this way has BlueCursor's tools and no shell or file tools. `agy` runs in its own sandbox, where only the `bluecursor` command is allowed out, for that run. Neither limit covers what they do with the mouse and keyboard: they can open a terminal and type, without asking. A command soon after the last one (10 minutes) continues the same conversation.
 
 ## Command line
 

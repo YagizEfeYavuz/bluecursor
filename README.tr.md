@@ -42,9 +42,11 @@ BLUECURSOR_LOCK=1 BLUECURSOR_ASK=1 bluecursor daemon restart
 
 ## Sesli komut
 
-Bir tuşu basılı tut, ne yapılacağını söyle, bırak. Duyulan metin ekranın üstünde iki saniye görünür (Esc iptal eder), sonra arka planda bir [Claude Code](https://claude.com/claude-code) oturumu işi yapar. Şimdilik yalnız Hyprland.
+Bir tuşu basılı tut, ne yapılacağını söyle, bırak. Sesi `agy` yazıya çevirir, metin ekranın üstünde iki saniye görünür (Esc iptal eder), sonra arka planda bir [Claude Code](https://claude.com/claude-code) ya da Antigravity CLI oturumuna "BlueCursor'u başlat" denip komut verilir. Şimdilik yalnız Hyprland.
 
-Gerekenler: oturum açılmış `claude`, `pw-record`, [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (`whisper-cli`) ve `~/.local/share/bluecursor/models/` içinde bir `ggml-*.bin` modeli (ya da `BLUECURSOR_WHISPER_MODEL`). Ses bilgisayarında yazıya çevrilir ve silinir. Konuşma dili `BLUECURSOR_VOICE_LANG` ile değiştirilebilir.
+Gerekenler: oturum açılmış `agy` ve `pw-record`; işi Claude yapacaksa ayrıca `claude`. Model indirilmez. **Ses kaydın, işi hangi ajan yaparsa yapsın, yazıya çevrilmek için `agy` üzerinden Google'a gider**; bilgisayardaki dosya sonra silinir. Denemede yazıya çevirme yaklaşık 10 saniye sürdü.
+
+Komut varsayılan olarak Claude'a gider. `bluecursor voice start --agent agy` (ya da `BLUECURSOR_VOICE_AGENT=agy`) Antigravity'ye yollar; iki ayrı tuşla iki ajana ulaşabilirsin.
 
 Tuşu kendin bağlarsın; Lua ayarında örneğin:
 
@@ -60,7 +62,7 @@ bind  = SUPER, Y, exec, bluecursor voice start
 bindr = SUPER, Y, exec, bluecursor voice stop
 ```
 
-Bu yolla başlayan ajanın BlueCursor araçları vardır; kabuk ve dosya araçları yoktur. Bu bir korumalı alan değildir: fare ve klavyeyle terminal açıp yazabilir ve sormaz. Son komuttan sonraki 10 dakika içindeki komut aynı konuşmayı sürdürür.
+Bu yolla başlayan Claude'un yalnız BlueCursor araçları vardır; kabuk ve dosya araçları yoktur. `agy` kendi korumalı alanında çalışır, oradan dışarı yalnız `bluecursor` komutuna, yalnız o çalıştırma için izin verilir. İki sınır da fare ve klavyeyle yaptıklarını kapsamaz: terminal açıp yazabilirler ve sormazlar. Son komuttan sonraki 10 dakika içindeki komut aynı konuşmayı sürdürür.
 
 ## Lisans
 

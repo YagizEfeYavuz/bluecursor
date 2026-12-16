@@ -49,6 +49,8 @@ class FakeTranscriber:
 
 
 class FakeAgent:
+    profile = "claude"
+
     def __init__(self):
         self.ran: list[tuple[str, str | None]] = []
         self.killed = 0
@@ -184,6 +186,16 @@ class TestVoice(unittest.TestCase):
         self.assertEqual((agent.killed, ui.closed), (1, closed))
         v.join(5)
 
+    def test_another_agent_gets_its_own_session(self):
+        v, _, _, claude, _, _ = make_voice()
+        say(v)
+        agy = FakeAgent()
+        v.start(agy)
+        v.stop()
+        v.join(5)
+        self.assertEqual(agy.ran, [("firefox aç", None)])
+        self.assertEqual(len(claude.ran), 1)
+
     def test_silence_runs_nothing(self):
         v, _, transcriber, agent, ui, _ = make_voice()
         transcriber.text = ""
@@ -214,24 +226,92 @@ class TestTranscriber(unittest.TestCase):
             self.assertEqual(voice_mod.clean_transcript(heard), meant)
 
 
-class TestModelChoice(unittest.TestCase):
-    def pick(self, files, spoken):
+class TestAgyTranscriber(unittest.TestCase):
+    def hear(self, stdout="Firefox aç.", size=64000, fail_with_model=False):
+        calls = []
+
+        def run(args, **kw):
+            calls.append((args, kw, sorted(p.name for p in Path(kw["cwd"]).iterdir())))
+            if fail_with_model and "--model" in args:
+                raise voice_mod.subprocess.CalledProcessError(1, args)
+            return mock.Mock(stdout=stdout)
+
         with tempfile.TemporaryDirectory() as tmp:
-            for name in files:
-                (Path(tmp) / name).touch()
-            env = {"BLUECURSOR_VOICE_LANG": spoken, "BLUECURSOR_WHISPER_MODEL": ""}
-            with mock.patch.object(voice_mod, "MODEL_DIR", Path(tmp)), mock.patch.dict(voice_mod.os.environ, env):
-                model = voice_mod.Transcriber().model()
-        return model and model.name
+            clip = Path(tmp) / "voice-x.wav"
+            clip.write_bytes(b"0" * size)
+            with mock.patch.object(voice_mod.subprocess, "run", run):
+                text = voice_mod.AgyTranscriber(executable="/bin/agy")(clip)
+        return text, calls
 
-    def test_an_english_only_model_is_not_used_for_other_languages(self):
-        files = ("ggml-base.en.bin", "ggml-small.bin")
-        self.assertEqual(self.pick(files, "tr"), "ggml-small.bin")
-        self.assertIsNone(self.pick(files[:1], "tr"))
-        self.assertEqual(self.pick(files[:1], "en"), "ggml-base.en.bin")
+    def test_agy_hears_the_clip_alone_and_cannot_act_on_it(self):
+        text, [(args, kw, files)] = self.hear()
+        self.assertEqual((text, files), ("Firefox aç.", ["clip.wav"]))
+        self.assertEqual(args[args.index("--mode") + 1], "plan")
+        self.assertIn("--sandbox", args)
+        self.assertNotIn("--dangerously-skip-permissions", args)
 
-    def test_the_most_capable_of_several_is_used(self):
-        self.assertEqual(self.pick(("ggml-base.bin", "ggml-small.bin", "ggml-tiny.bin"), "tr"), "ggml-small.bin")
+    def test_a_model_that_is_gone_is_not_the_end(self):
+        text, calls = self.hear(fail_with_model=True)
+        self.assertEqual((text, len(calls)), ("Firefox aç.", 2))
+
+    def test_silence_and_a_tap_on_the_key_are_nothing(self):
+        self.assertEqual(self.hear(stdout="NO_AUDIO\n")[0], "")
+        self.assertEqual(self.hear(size=1000), ("", []))
+
+
+def agy_step(kind, state="DONE", **more):
+    return {"event": "step_update", "step_update": {"step_type": kind, "state": state, **more}}
+
+
+class TestAgyAgent(unittest.TestCase):
+    def run_with(self, events, resume=None):
+        seen, statuses = {}, []
+
+        class Proc:
+            pid = 1
+
+            def __init__(self, args, **kw):
+                seen.update(args=args, kw=kw)
+                self.stdin = None
+                self.stdout = io.StringIO("".join(json.dumps(e) + "\n" for e in events))
+
+            def wait(self, timeout=None):
+                return 0
+
+            def poll(self):
+                return 0
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(voice_mod.subprocess, "Popen", Proc):
+            agent = voice_mod.AgyAgent(Path(tmp), executable="/bin/agy")
+            res = agent.run("Firefox aç", resume, statuses.append, threading.Event())
+        return res, seen, statuses
+
+    def test_only_bluecursor_may_leave_the_sandbox(self):
+        _, seen, _ = self.run_with([], resume="abc")
+        args = seen["args"]
+        self.assertEqual(
+            json.loads(args[args.index("--settings") + 1]), {"permissions": {"allow": ["command(bluecursor)"]}})
+        self.assertNotIn("--dangerously-skip-permissions", args)
+        self.assertEqual(args[args.index("--conversation") + 1], "abc")
+        prompt = args[args.index("-p") + 1]
+        self.assertTrue(prompt.startswith(voice_mod.t("voice_prefix", text="Firefox aç")), prompt)
+        self.assertTrue(seen["kw"]["start_new_session"])
+
+    def test_events_become_statuses_and_a_result(self):
+        command = lambda line: agy_step("tool", "ACTIVE", tool_name="run_command",
+                                        tool_info={"parameters": {"CommandLine": line}})
+        res, _, statuses = self.run_with([
+            {"event": "init", "conversation_id": "c1"},
+            command("bluecursor --profile antigravity launch firefox"),
+            command("bluecursor --profile antigravity type 'secret words'"),
+            agy_step("agent_response", "ACTIVE", step_index=3, text_delta="Buldum"),
+            agy_step("agent_response", "DONE", step_index=3, text_delta=".\n"),
+            {"event": "result", "result": {"status": "SUCCESS", "response": "Arıyorum.\nŞarkı çalıyor.\n"}},
+        ])
+        self.assertIn("firefox", statuses[0])
+        self.assertNotIn("secret", " ".join(statuses))
+        self.assertEqual(statuses[-1], "Buldum.")
+        self.assertEqual(res, {"ok": True, "text": "Şarkı çalıyor.", "session_id": "c1"})
 
 
 class TestClaudeAgent(unittest.TestCase):
@@ -277,8 +357,8 @@ class TestClaudeAgent(unittest.TestCase):
         self.assertEqual(args[args.index("--resume") + 1], "abc")
         for flag in ("-p", "--strict-mcp-config", "--disable-slash-commands"):
             self.assertIn(flag, args)
-        self.assertEqual(seen["prompt"], "--help me")
-        self.assertNotIn("--help me", args)
+        self.assertEqual(seen["prompt"], voice_mod.t("voice_prefix", text="--help me"))
+        self.assertFalse(any("--help me" in a for a in args))
         self.assertTrue(seen["kw"]["start_new_session"])  # so Esc can take its children too
         self.assertEqual(list(seen["mcp"]["mcpServers"]), ["bluecursor"])
 
@@ -316,7 +396,10 @@ class TestDaemonVoice(unittest.TestCase):
         self.d._voice_watch = self.watch = FakeLock()
         self.watch.grabs = False
         v = self.d._voice
-        v.recorder, v.transcriber, v.agent = FakeRecorder(), FakeTranscriber(), FakeAgent()
+        v.recorder, v.transcriber = FakeRecorder(), FakeTranscriber()
+        self.claude, self.agy = FakeAgent(), FakeAgent()
+        self.agy.profile = "antigravity"
+        self.d._voice_agents = {"claude": self.claude, "agy": self.agy}
         v.confirm_s = v.linger_s = 0.0
 
     def send(self, cmd):
@@ -330,7 +413,7 @@ class TestDaemonVoice(unittest.TestCase):
         self.assertIsNone(self.d._lease.holder())  # the agent takes it itself
         self.send("voice_stop")
         self.d._voice.join(5)
-        self.assertEqual(self.d._voice.agent.ran, [("firefox aç", None)])
+        self.assertEqual(self.claude.ran, [("firefox aç", None)])
         self.assertFalse(self.watch.held)
         self.assertFalse(self.d.overlay.state.active)
 
@@ -339,13 +422,20 @@ class TestDaemonVoice(unittest.TestCase):
         self.d._on_lock_released("esc")
         self.d._voice.join(5)
         self.assertFalse(self.d._voice.busy)
-        self.assertEqual(self.d._voice.agent.ran, [])
+        self.assertEqual(self.claude.ran, [])
 
     def test_a_new_command_is_not_blocked_by_an_earlier_esc(self):
         self.d._on_lock_released("esc")
         self.assertTrue(self.send("voice_start")["ok"])
         self.assertTrue(self.d.handle_command({"cmd": "key", "combo": "a", "profile": "claude"})["ok"])
         self.d._voice.cancel()
+
+    def test_the_key_can_name_the_agent(self):
+        self.d.handle_command({"cmd": "voice_start", "agent": "agy"})
+        self.send("voice_stop")
+        self.d._voice.join(5)
+        self.assertEqual((len(self.agy.ran), self.claude.ran), (1, []))
+        self.assertFalse(self.d.handle_command({"cmd": "voice_start", "agent": "yok"})["ok"])
 
     def test_listening_is_not_idle(self):
         self.send("voice_start")

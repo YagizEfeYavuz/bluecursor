@@ -44,7 +44,7 @@ from .kwin_bridge import KWinBridge, capture_screen_image, capture_screenshot
 from .locator import find_text_targets, find_ui_elements, launch_application
 from .overlay import OverlayManager
 from .permissions import AppPermissions, active_app, app_at
-from .voice import ClaudeAgent, Recorder, Transcriber, Voice
+from .voice import AgyAgent, AgyTranscriber, ClaudeAgent, Recorder, Voice
 from .watch import blank, effect, ruled, view_box, wait_until_still
 
 
@@ -299,6 +299,7 @@ class VoiceSign:
     def open(self) -> str | None:
         d = self._daemon
         # A watcher of its own: it never grabs, or the key could not come up again.
+        d._maybe_apply_profile({"profile": d._voice.agent.profile})  # its colour and icon
         if not d._voice_watch.acquire():
             return "esc"
         try:
@@ -362,7 +363,8 @@ class BlueCursorDaemon:
             functools.partial(default_spawn, False), self._on_lock_released,
             idle_s=float("inf"), grabs=False,  # released when the command ends, not by idling
         )
-        self._voice = Voice(Recorder(), Transcriber(), ClaudeAgent(), VoiceSign(self))
+        self._voice_agents = {"claude": ClaudeAgent(), "agy": AgyAgent()}
+        self._voice = Voice(Recorder(), AgyTranscriber(), self._voice_agents["claude"], VoiceSign(self))
         self._last_command = 0.0
         self._cmd_epoch = threading.local()  # Esc presses seen when this command arrived
         self._keys_lock = threading.RLock()  # an input call and Esc's key release take turns
@@ -680,8 +682,11 @@ class BlueCursorDaemon:
 
         # The push-to-talk key: it takes no lock, the agent it starts takes them itself.
         if cmd == "voice_start":
+            name = str(req.get("agent") or os.environ.get("BLUECURSOR_VOICE_AGENT") or "claude")
+            if name not in self._voice_agents:
+                return {"ok": False, "error": f"unknown voice agent: {name} (claude or agy)"}
             self._interrupted_until = 0.0  # a new instruction from the user
-            return self._voice.start()
+            return self._voice.start(self._voice_agents[name])
         if cmd == "voice_stop":
             return self._voice.stop()
 

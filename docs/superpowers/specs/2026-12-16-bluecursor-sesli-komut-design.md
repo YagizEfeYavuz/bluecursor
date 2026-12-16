@@ -1,6 +1,17 @@
 # BlueCursor sesli komut (tasarım)
 
-Durum: onay bekliyor.
+Durum: onaylandı ve uygulandı; gerçek mikrofon, tuş ve ekran denemesi bekliyor.
+
+## Sonradan değişen kararlar (16 Aralık, kullanıcı kararı)
+
+Aşağıdaki "Parçalar" ve "Gerekenler" içindeki whisper ve model maddeleri geçersiz.
+
+- BlueCursor kendi yapay zeka modelini getirmez ve indirtmez.
+- Sesi `agy` yazıya çevirir (`--mode plan --sandbox`, klasörde yalnız kayıt). Ses Google'a gider. Yarım saniyeden kısa kayıt atılır.
+- Komut `claude`'a ya da `agy`'ye gider (`--agent`), başına "BlueCursor'u başlat" eklenir.
+- `agy` kendi skill'ini kullanır. Tek istem modunda kabuğu korumalı alandadır; yalnız `command(bluecursor)` o çalıştırma için dışarı izinlidir ve `agy` ayarlarına yazılmaz.
+
+Denenen (robot sesiyle): çevirme 10 sn, `claude` ile komut 5 sn, `agy` ile 46 sn. `agy` sandbox'ta `bluecursor` dışında bir komut ev klasörüne yazamadı.
 
 ## Amaç
 
