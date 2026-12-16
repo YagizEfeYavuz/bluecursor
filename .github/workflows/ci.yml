@@ -12,7 +12,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    container: archlinux:latest
+    # The official image from GitHub's registry: Docker Hub turns CI runners away with 429.
+    container: ghcr.io/archlinux/archlinux:latest
     steps:
       - name: Install dependencies
         run: >
