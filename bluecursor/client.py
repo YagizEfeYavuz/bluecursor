@@ -322,6 +322,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("lock", parents=[common], help="Acquire Multi-AI session lock (or wait in queue)")
     sub.add_parser("unlock", parents=[common], help="Release Multi-AI session lock")
 
+    s_vo = sub.add_parser("voice", help="Push-to-talk: bind `start` to a key press and `stop` to its release")
+    s_vo.add_argument("action", choices=["start", "stop"])
+
     s_dm = sub.add_parser("daemon", help="Manage background daemon")
     s_dm.add_argument("action", choices=("ensure", "stop", "restart"))
 
@@ -399,6 +402,8 @@ def main(argv: list[str] | None = None) -> int:
         res = _req({"cmd": "status"})
     elif args.subcmd == "profiles":
         res = _req({"cmd": "profiles"})
+    elif args.subcmd == "voice":
+        res = client.request({"cmd": f"voice_{args.action}"}, timeout=15.0)
     elif args.subcmd == "lock":
         res = _req({"cmd": "lock"})
     elif args.subcmd == "unlock":

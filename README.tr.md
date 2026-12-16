@@ -40,6 +40,28 @@ Esc'in duyulması için kullanıcının `input` grubunda olması gerekir (`sudo 
 BLUECURSOR_LOCK=1 BLUECURSOR_ASK=1 bluecursor daemon restart
 ```
 
+## Sesli komut
+
+Bir tuşu basılı tut, ne yapılacağını söyle, bırak. Duyulan metin ekranın üstünde iki saniye görünür (Esc iptal eder), sonra arka planda bir [Claude Code](https://claude.com/claude-code) oturumu işi yapar. Şimdilik yalnız Hyprland.
+
+Gerekenler: oturum açılmış `claude`, `pw-record`, [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (`whisper-cli`) ve `~/.local/share/bluecursor/models/` içinde bir `ggml-*.bin` modeli (ya da `BLUECURSOR_WHISPER_MODEL`). Ses bilgisayarında yazıya çevrilir ve silinir. Konuşma dili `BLUECURSOR_VOICE_LANG` ile değiştirilebilir.
+
+Tuşu kendin bağlarsın; Lua ayarında örneğin:
+
+```lua
+hl.bind("SUPER + Y", hl.dsp.exec_cmd("bluecursor voice start"))
+hl.bind("SUPER + Y", hl.dsp.exec_cmd("bluecursor voice stop"), { release = true })
+```
+
+`hyprland.conf` kullanıyorsan:
+
+```
+bind  = SUPER, Y, exec, bluecursor voice start
+bindr = SUPER, Y, exec, bluecursor voice stop
+```
+
+Bu yolla başlayan ajanın BlueCursor araçları vardır; kabuk ve dosya araçları yoktur. Bu bir korumalı alan değildir: fare ve klavyeyle terminal açıp yazabilir ve sormaz. Son komuttan sonraki 10 dakika içindeki komut aynı konuşmayı sürdürür.
+
 ## Lisans
 
 [MIT](LICENSE). `assets/bibata-blue/` imleç teması [Bibata](https://github.com/ful1e5/Bibata_Cursor)'nın yeniden renklendirilmiş halidir ve [GPL-3.0](assets/bibata-blue/LICENSE) kalır.

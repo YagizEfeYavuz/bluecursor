@@ -44,6 +44,7 @@ from .kwin_bridge import KWinBridge, capture_screen_image, capture_screenshot
 from .locator import find_text_targets, find_ui_elements, launch_application
 from .overlay import OverlayManager
 from .permissions import AppPermissions, active_app, app_at
+from .voice import ClaudeAgent, Recorder, Transcriber, Voice
 from .watch import blank, effect, ruled, view_box, wait_until_still
 
 
@@ -289,6 +290,36 @@ class MultiAILease:
             return {"ok": True, "released": True, "previous_owner": prev}
 
 
+class VoiceSign:
+    """The pill and the Esc watcher of a spoken command, as `voice.Voice` sees them."""
+
+    def __init__(self, daemon: "BlueCursorDaemon") -> None:
+        self._daemon = daemon
+
+    def open(self) -> str | None:
+        d = self._daemon
+        # A watcher of its own: it never grabs, or the key could not come up again.
+        if not d._voice_watch.acquire():
+            return "esc"
+        try:
+            d._run_on_gtk(d.overlay.activate)
+        except Exception:
+            return "screen"
+        return None
+
+    def show(self, text: str) -> None:
+        d = self._daemon
+        if not d.overlay.state.active:  # the agent said stop; the answer still needs showing
+            d._run_on_gtk(d.overlay.activate)
+        d._run_on_gtk(lambda: d.overlay.set_voice_hint(text))
+
+    def close(self) -> None:
+        d = self._daemon
+        d._voice_watch.release()
+        d._run_on_gtk(lambda: d.overlay.set_voice_hint(""))
+        d._end_session(restore_pointer=False)
+
+
 class BlueCursorDaemon:
     """Single-instance daemon owning the overlay windows and EIS input session."""
 
@@ -327,6 +358,11 @@ class BlueCursorDaemon:
         self._awaiting_approval = False
         self._esc_count = 0
         self._holding = False  # a session kept only so the cursor stays
+        self._voice_watch = InputLock(
+            functools.partial(default_spawn, False), self._on_lock_released,
+            idle_s=float("inf"), grabs=False,  # released when the command ends, not by idling
+        )
+        self._voice = Voice(Recorder(), Transcriber(), ClaudeAgent(), VoiceSign(self))
         self._last_command = 0.0
         self._cmd_epoch = threading.local()  # Esc presses seen when this command arrived
         self._keys_lock = threading.RLock()  # an input call and Esc's key release take turns
@@ -362,7 +398,9 @@ class BlueCursorDaemon:
         if self._lock.grabs:
             text = lock_hint(th.name, th.label) if locked else t("lock_failed")
         else:
-            text = t("watch_hint", label=th.label) if locked else t("watch_failed")
+            # With the agent's icon on the pill there is no need to name it.
+            short = t("watch_hint_short") if self.overlay.has_icon() else t("watch_hint", label=th.label)
+            text = short if locked else t("watch_failed")
         self._set_hint(text)
         self._lock_shown = locked
 
@@ -418,6 +456,7 @@ class BlueCursorDaemon:
         if reason == "esc":
             self._esc_count += 1
             self._interrupted_until = self._clock() + INTERRUPT_BLOCK_SEC
+            self._voice.cancel()
         self._end_session(restore_pointer=False)
         holder = self._lease.holder()
         if holder is not None:
@@ -425,8 +464,10 @@ class BlueCursorDaemon:
 
     def _tick_lock(self) -> bool:
         self._lock.tick()
+        self._voice_watch.tick()
         if (
             self.overlay.state.active
+            and not self._voice.busy  # listening and thinking are not silence
             and self._clock() - self._last_command > SESSION_IDLE_SEC
             and self._action_lock.acquire(blocking=False)  # a running command is not silence
         ):
@@ -636,6 +677,13 @@ class BlueCursorDaemon:
                 finally:
                     self._action_lock.release()
             return self._run_cmd(req)
+
+        # The push-to-talk key: it takes no lock, the agent it starts takes them itself.
+        if cmd == "voice_start":
+            self._interrupted_until = 0.0  # a new instruction from the user
+            return self._voice.start()
+        if cmd == "voice_stop":
+            return self._voice.stop()
 
         if cmd not in ALLOWED_WHEN_INTERRUPTED and self._interrupted():
             return _interrupt_result()
@@ -1578,6 +1626,7 @@ class BlueCursorDaemon:
 
     def shutdown(self) -> bool:
         self._stop_event.set()
+        self._voice.shutdown()
         if self._server_sock is not None:
             try:
                 self._server_sock.close()

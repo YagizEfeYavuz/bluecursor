@@ -146,10 +146,14 @@ class TestStaysWhileLooking(unittest.TestCase):
         state = overlay.state
         state.active, state.cursor_x, state.cursor_y = True, 100.0, 100.0
         state.theme.label, state.lock_hint = "Claude", "working"
+        state.voice_hint = ""
         marks = dict((key[0], box) for key, box in OverlayManager.marks(overlay))
         self.assertEqual(marks["cursor"], (95, 97, 30, 30))
         self.assertLessEqual({"tag", "hint", "top", "bottom", "left", "right"}, set(marks))
         self.assertEqual(marks["bottom"], (0, 744, 1366, 24))
+        state.voice_hint = "a much longer line about what it is doing"
+        wider = dict((key[0], box) for key, box in OverlayManager.marks(overlay))["hint"]
+        self.assertGreater(wider[2], marks["hint"][2])  # a changing status is ours, not the action's
         state.active = False
         self.assertEqual(OverlayManager.marks(overlay), [])
 

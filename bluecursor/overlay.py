@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 import time
 from dataclasses import dataclass, field
@@ -29,6 +30,9 @@ from .xcursor import XcursorSprite, load_cursor_pack, tint_cursor_pack
 FRAME_RADIUS = 18.0
 FRAME_GLOW_PX = 22
 APPEAR_SEC = 0.6
+ICON_PX = 20
+ICON_SPACE = 28  # icon or dot, and the gap after it
+AGENT_ICONS = {"claude": "claude-desktop", "antigravity": "antigravity", "codex": "codex"}
 
 
 def _rounded_rect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
@@ -83,6 +87,7 @@ class OverlayState:
     visible_for_screenshot: bool = True
     observing: bool = False  # draw only what holds still, so two frames can be compared
     shown_at: float = float("-inf")
+    voice_hint: str = ""  # takes the pill over while a spoken command runs
     show_badge: bool = False
     status_text: str = "Antigravity"
     lock_hint: str = ""
@@ -189,7 +194,7 @@ class MonitorOverlayWindow(Gtk.Window):
         self._draw_blue_frame(cr, w, h, alpha, now)
         if st.show_badge and st.status_text and not st.observing:
             self._draw_corner_badge(cr, w, st, alpha)
-        if st.lock_hint:
+        if st.voice_hint or st.lock_hint:
             self._draw_lock_hint(cr, w, st, alpha)
 
         # Translate global coordinates to this monitor's local coordinate space
@@ -504,13 +509,15 @@ class MonitorOverlayWindow(Gtk.Window):
 
 
     def _draw_lock_hint(self, cr: cairo.Context, w: float, st: OverlayState, alpha: float) -> None:
-        """Top-centre pill saying who holds the input and how to take it back."""
+        """Top-centre pill: the agent's icon, what it is doing and how to stop it."""
         th = st.theme
+        text = st.voice_hint or st.lock_hint
+        icon = agent_icon(th.name)
         cr.save()
         cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
         cr.set_font_size(13.0)
-        ext = cr.text_extents(st.lock_hint)
-        bw, bh = ext.width + 32.0, 28.0
+        ext = cr.text_extents(text)
+        bw, bh = ext.width + 32.0 + ICON_SPACE, 28.0
         bx, by = (w - bw) / 2.0, 10.0
         r = bh / 2.0
         cr.new_sub_path()
@@ -523,9 +530,29 @@ class MonitorOverlayWindow(Gtk.Window):
         cr.set_source_rgba(*th.primary_rgb, 0.95 * alpha)
         cr.stroke()
         cr.set_source_rgba(0.97, 0.98, 1.0, alpha)
-        cr.move_to(bx + 16.0 - ext.x_bearing, by + bh / 2.0 - (ext.y_bearing + ext.height / 2.0))
-        cr.show_text(st.lock_hint)
+        cr.move_to(bx + 16.0 + ICON_SPACE - ext.x_bearing, by + bh / 2.0 - (ext.y_bearing + ext.height / 2.0))
+        cr.show_text(text)
+        if icon is not None:
+            Gdk.cairo_set_source_pixbuf(cr, icon, bx + 10.0, by + (bh - ICON_PX) / 2.0)
+            cr.paint_with_alpha(alpha)
+        else:
+            cr.set_source_rgba(*th.primary_rgb, alpha)
+            cr.arc(bx + 10.0 + ICON_PX / 2.0, by + bh / 2.0, 6.0, 0, 2 * math.pi)
+            cr.fill()
         cr.restore()
+
+
+@functools.lru_cache(maxsize=8)
+def agent_icon(profile: str) -> Any:
+    """The agent's own icon if its app is installed: read from the system, not shipped."""
+    name = AGENT_ICONS.get(profile)
+    theme = Gtk.IconTheme.get_default()
+    if name is None or theme is None:
+        return None
+    try:
+        return theme.load_icon(name, ICON_PX, Gtk.IconLookupFlags.FORCE_SIZE)
+    except GLib.Error:
+        return None
 
 
 class OverlayManager:
@@ -632,6 +659,13 @@ class OverlayManager:
         self.state.lock_hint = text
         self._queue_draw_all()
 
+    def set_voice_hint(self, text: str) -> None:
+        self.state.voice_hint = text
+        self._queue_draw_all()
+
+    def has_icon(self) -> bool:
+        return agent_icon(self.state.theme.name) is not None
+
     def set_badge_visible(self, visible: bool) -> None:
         self.state.show_badge = bool(visible)
         self._queue_draw_all()
@@ -661,7 +695,8 @@ class OverlayManager:
             (("tag", x, y), (x + 7 - tag // 2, y + 24, tag, 19)),
         ]
         band = FRAME_GLOW_PX + 2
-        wide = len(st.lock_hint) * 9 + 40
+        hint = st.voice_hint or st.lock_hint
+        wide = len(hint) * 9 + 40 + ICON_SPACE
         for window in self.windows:
             geo = window._geo
             # The border is not there yet in the frame before a session's first action.
@@ -672,9 +707,9 @@ class OverlayManager:
                 ("right", (geo.x + geo.width - band, geo.y, band, geo.height)),
             ):
                 out.append(((side, geo.x, geo.y), box))
-            if st.lock_hint:
+            if hint:
                 box = (geo.x + (geo.width - wide) // 2, geo.y + 8, wide, 32)
-                out.append((("hint", st.lock_hint, geo.x, geo.y), box))
+                out.append((("hint", hint, geo.x, geo.y), box))
         return out
 
     def set_screenshot_hidden(self, hidden: bool) -> None:

@@ -99,6 +99,28 @@ mkdir -p ~/.claude/skills && cp -r "$(npm root -g)/bluecursor/skills/bluecursor"
 
 From a source checkout the folder is `skills/bluecursor`. For Codex and other agents, copy it into their skills folder (for example `~/.agents/skills/`).
 
+## Voice commands
+
+Hold a key, say what to do, release. What was heard is shown at the top of the screen for two seconds (Esc cancels), then a headless [Claude Code](https://claude.com/claude-code) run carries it out. Hyprland only so far.
+
+You need `claude` (signed in), `pw-record`, [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (`whisper-cli`) and a `ggml-*.bin` model in `~/.local/share/bluecursor/models/` (or `BLUECURSOR_WHISPER_MODEL`). The audio is transcribed on your machine and deleted. `BLUECURSOR_VOICE_LANG` overrides the spoken language.
+
+Bind the key yourself, for example in a Lua config:
+
+```lua
+hl.bind("SUPER + Y", hl.dsp.exec_cmd("bluecursor voice start"))
+hl.bind("SUPER + Y", hl.dsp.exec_cmd("bluecursor voice stop"), { release = true })
+```
+
+or in `hyprland.conf`:
+
+```
+bind  = SUPER, Y, exec, bluecursor voice start
+bindr = SUPER, Y, exec, bluecursor voice stop
+```
+
+The agent started this way has BlueCursor's tools and no shell or file tools. That is not a sandbox: with a mouse and a keyboard it can still open a terminal and type, and it does not ask before doing so. A command soon after the last one (10 minutes) continues the same conversation.
+
 ## Command line
 
 > Esc ends a session started with `bluecursor start`.

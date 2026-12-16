@@ -1,0 +1,339 @@
+"""Hold a key, say what to do, and an agent does it: no mic, model or account needed here."""
+
+import io
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from helpers import FakeLock, make_daemon
+
+from bluecursor import daemon as daemon_mod
+from bluecursor import voice as voice_mod
+
+
+class FakeRecorder:
+    def __init__(self):
+        self.on = False
+        self.path = None
+        self.problem = None
+
+    def missing(self):
+        return self.problem
+
+    def start(self):
+        self.on = True
+        handle = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
+        handle.close()
+        self.path = Path(handle.name)
+
+    def stop(self):
+        self.on = False
+        return self.path
+
+
+class FakeTranscriber:
+    def __init__(self, text="firefox aç"):
+        self.text, self.problem = text, None
+
+    def missing(self):
+        return self.problem
+
+    def __call__(self, path):
+        return self.text
+
+
+class FakeAgent:
+    def __init__(self):
+        self.ran: list[tuple[str, str | None]] = []
+        self.killed = 0
+        self.problem = None
+        self.hold = None  # an Event to keep the run going
+
+    def missing(self):
+        return self.problem
+
+    def run(self, text, resume, on_status, cancelled):
+        self.ran.append((text, resume))
+        on_status("Firefox açılıyor…")
+        if self.hold:
+            self.hold.wait(5)
+        return {"ok": True, "text": "Açıldı.", "session_id": "abc"}
+
+    def kill(self):
+        self.killed += 1
+        if self.hold:
+            self.hold.set()
+
+
+class FakeUi:
+    def __init__(self):
+        self.shown: list[str] = []
+        self.closed = 0
+        self.esc_heard = True
+        self.visible = True
+
+    def open(self):
+        if not self.esc_heard:
+            return "esc"
+        return None if self.visible else "screen"
+
+    def show(self, text):
+        self.shown.append(text)
+
+    def close(self):
+        self.closed += 1
+
+
+def make_voice(**parts):
+    recorder, transcriber, agent, ui = FakeRecorder(), FakeTranscriber(), FakeAgent(), FakeUi()
+    now = [1000.0]
+    v = voice_mod.Voice(
+        recorder, transcriber, agent, ui, clock=lambda: now[0], confirm_s=0.0, linger_s=0.0,
+    )
+    return v, recorder, transcriber, agent, ui, now
+
+
+def say(v):
+    v.start()
+    v.stop()
+    v.join(5)
+
+
+class TestVoice(unittest.TestCase):
+    def test_what_was_heard_is_shown_and_then_run(self):
+        v, recorder, _, agent, ui, _ = make_voice()
+        say(v)
+        self.assertEqual(agent.ran, [("firefox aç", None)])
+        heard = next(i for i, s in enumerate(ui.shown) if "firefox aç" in s)
+        self.assertLess(heard, next(i for i, s in enumerate(ui.shown) if "açılıyor" in s))
+        self.assertIn("Açıldı.", ui.shown[-1])
+        self.assertEqual(ui.closed, 1)
+        self.assertFalse(recorder.path.exists())  # the audio is not kept
+        self.assertFalse(v.busy)
+
+    def test_cancel_during_the_confirm_time_runs_nothing(self):
+        v, _, _, agent, ui, _ = make_voice()
+        v.confirm_s = 5.0
+        v.start()
+        v.stop()
+        v.cancel()
+        v.join(5)
+        self.assertEqual(agent.ran, [])
+        self.assertFalse(v.busy)
+
+    def test_cancel_stops_a_running_agent(self):
+        v, _, _, agent, ui, _ = make_voice()
+        agent.hold = threading.Event()
+        v.start()
+        v.stop()
+        for _ in range(500):
+            if agent.ran:
+                break
+            threading.Event().wait(0.01)
+        v.cancel()
+        v.join(5)
+        self.assertEqual(agent.killed, 1)
+        self.assertNotIn("Açıldı.", " ".join(ui.shown))
+
+    def test_cancel_while_listening_drops_the_recording(self):
+        v, recorder, _, agent, _, _ = make_voice()
+        v.start()
+        v.cancel()
+        v.stop()  # the key comes up afterwards
+        v.join(5)
+        self.assertEqual((recorder.on, agent.ran), (False, []))
+        self.assertFalse(recorder.path.exists())
+
+    def test_a_follow_up_continues_the_session_for_ten_minutes(self):
+        v, _, _, agent, _, now = make_voice()
+        say(v)
+        now[0] += 60
+        say(v)
+        now[0] += voice_mod.RESUME_SEC + 1
+        say(v)
+        self.assertEqual([r for _, r in agent.ran], [None, "abc", None])
+
+    def test_a_key_release_that_never_comes_does_not_leave_the_mic_on(self):
+        v, recorder, _, agent, _, _ = make_voice()
+        v.max_listen_s = 0.05
+        v.start()
+        for _ in range(500):
+            if agent.ran:
+                break
+            threading.Event().wait(0.01)
+        v.join(5)
+        self.assertEqual((recorder.on, len(agent.ran)), (False, 1))
+
+    def test_shutting_down_stops_the_agent_without_touching_the_screen(self):
+        v, _, _, agent, ui, _ = make_voice()
+        agent.hold = threading.Event()
+        v.start()
+        v.stop()
+        for _ in range(500):
+            if agent.ran:
+                break
+            threading.Event().wait(0.01)
+        closed = ui.closed
+        v.shutdown()
+        self.assertEqual((agent.killed, ui.closed), (1, closed))
+        v.join(5)
+
+    def test_silence_runs_nothing(self):
+        v, _, transcriber, agent, ui, _ = make_voice()
+        transcriber.text = ""
+        say(v)
+        self.assertEqual(agent.ran, [])
+        self.assertTrue(ui.shown)
+
+    def test_nothing_is_recorded_without_the_tools_the_sign_or_esc(self):
+        for break_it in ("recorder", "transcriber", "agent", "esc", "screen"):
+            v, recorder, transcriber, agent, ui, _ = make_voice()
+            if break_it == "esc":
+                ui.esc_heard = False
+            elif break_it == "screen":
+                ui.visible = False
+            else:
+                {"recorder": recorder, "transcriber": transcriber, "agent": agent}[break_it].problem = "x"
+            res = v.start()
+            v.join(5)
+            self.assertFalse(res["ok"], break_it)
+            self.assertFalse(recorder.on, break_it)
+            self.assertEqual(agent.ran, [], break_it)
+            self.assertFalse(v.busy, break_it)
+
+
+class TestTranscriber(unittest.TestCase):
+    def test_noise_markers_are_not_speech(self):
+        for heard, meant in (("[BLANK_AUDIO]\n", ""), (" (müzik) Firefox aç.\n", "Firefox aç."), ("\n a\n b \n", "a b")):
+            self.assertEqual(voice_mod.clean_transcript(heard), meant)
+
+
+class TestClaudeAgent(unittest.TestCase):
+    def test_a_cancel_that_came_while_starting_still_stops_it(self):
+        cancelled = threading.Event()
+        cancelled.set()
+        with mock.patch.object(voice_mod.ClaudeAgent, "kill") as kill:
+            self.run_with([], cancelled=cancelled)
+        kill.assert_called()
+
+    def run_with(self, lines, env=None, resume=None, cancelled=None):
+        seen = {}
+        statuses = []
+
+        class Proc:
+            pid = 1
+            returncode = 0
+
+            def __init__(self, args, **kw):
+                seen.update(args=args, kw=kw)
+                self.stdin = io.StringIO()
+                self.stdin.close = lambda: seen.update(prompt=self.stdin.getvalue())
+                self.stdout = io.StringIO("".join(json.dumps(e) + "\n" for e in lines))
+
+            def wait(self, timeout=None):
+                return 0
+
+            def poll(self):
+                return 0
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(voice_mod.subprocess, "Popen", Proc):
+            agent = voice_mod.ClaudeAgent(Path(tmp), executable="/bin/claude", env=env or {})
+            res = agent.run("--help me", resume, statuses.append, cancelled or threading.Event())
+            seen["mcp"] = json.loads((Path(tmp) / "mcp.json").read_text())
+        return res, seen, statuses
+
+    def test_the_agent_gets_only_bluecursor_and_the_words_on_stdin(self):
+        _, seen, _ = self.run_with([], resume="abc")
+        args = seen["args"]
+        self.assertEqual(args[args.index("--tools") + 1], "")
+        self.assertEqual(args[args.index("--allowedTools") + 1], "mcp__bluecursor")
+        self.assertEqual(args[args.index("--setting-sources") + 1], "")
+        self.assertEqual(args[args.index("--resume") + 1], "abc")
+        for flag in ("-p", "--strict-mcp-config", "--disable-slash-commands"):
+            self.assertIn(flag, args)
+        self.assertEqual(seen["prompt"], "--help me")
+        self.assertNotIn("--help me", args)
+        self.assertTrue(seen["kw"]["start_new_session"])  # so Esc can take its children too
+        self.assertEqual(list(seen["mcp"]["mcpServers"]), ["bluecursor"])
+
+    def test_a_surrounding_claude_session_is_not_passed_on(self):
+        env = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s", "ANTHROPIC_BASE_URL": "u",
+               "CLAUDE_CONFIG_DIR": "c", "HOME": "h"}
+        _, seen, _ = self.run_with([], env=env)
+        self.assertEqual(set(seen["kw"]["env"]), {"CLAUDE_CONFIG_DIR", "HOME"})
+        _, seen, _ = self.run_with([], env={"ANTHROPIC_BASE_URL": "mine", "HOME": "h"})
+        self.assertIn("ANTHROPIC_BASE_URL", seen["kw"]["env"])
+
+    def test_events_become_short_statuses_and_a_result(self):
+        tool = lambda name, **i: {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": f"mcp__bluecursor__bluecursor_{name}", "input": i}]}}
+        res, _, statuses = self.run_with([
+            {"type": "system", "subtype": "init", "session_id": "s1"},
+            tool("launch", app="firefox"),
+            tool("type", text="secret words"),
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "Buldum.\nAyrıntı"}]}},
+            {"type": "result", "result": "Şarkı çalıyor.", "session_id": "s1", "is_error": False},
+        ])
+        self.assertIn("firefox", statuses[0])
+        self.assertNotIn("secret", " ".join(statuses))
+        self.assertEqual(statuses[-1], "Buldum.")
+        self.assertEqual(res, {"ok": True, "text": "Şarkı çalıyor.", "session_id": "s1"})
+
+    def test_no_result_is_a_failure(self):
+        res, _, _ = self.run_with([])
+        self.assertFalse(res["ok"])
+
+
+class TestDaemonVoice(unittest.TestCase):
+    def setUp(self):
+        self.d, self.lock = make_daemon()
+        self.d._voice_watch = self.watch = FakeLock()
+        self.watch.grabs = False
+        v = self.d._voice
+        v.recorder, v.transcriber, v.agent = FakeRecorder(), FakeTranscriber(), FakeAgent()
+        v.confirm_s = v.linger_s = 0.0
+
+    def send(self, cmd):
+        return self.d.handle_command({"cmd": cmd})
+
+    def test_the_key_listens_for_esc_and_shows_the_sign_while_recording(self):
+        self.assertTrue(self.send("voice_start")["ok"])
+        self.assertTrue(self.watch.held)
+        self.assertTrue(self.d.overlay.state.active)
+        self.d.overlay.set_voice_hint.assert_called()
+        self.assertIsNone(self.d._lease.holder())  # the agent takes it itself
+        self.send("voice_stop")
+        self.d._voice.join(5)
+        self.assertEqual(self.d._voice.agent.ran, [("firefox aç", None)])
+        self.assertFalse(self.watch.held)
+        self.assertFalse(self.d.overlay.state.active)
+
+    def test_esc_ends_the_voice_session(self):
+        self.send("voice_start")
+        self.d._on_lock_released("esc")
+        self.d._voice.join(5)
+        self.assertFalse(self.d._voice.busy)
+        self.assertEqual(self.d._voice.agent.ran, [])
+
+    def test_a_new_command_is_not_blocked_by_an_earlier_esc(self):
+        self.d._on_lock_released("esc")
+        self.assertTrue(self.send("voice_start")["ok"])
+        self.assertTrue(self.d.handle_command({"cmd": "key", "combo": "a", "profile": "claude"})["ok"])
+        self.d._voice.cancel()
+
+    def test_listening_is_not_idle(self):
+        self.send("voice_start")
+        self.d.now[0] += daemon_mod.SESSION_IDLE_SEC + 1
+        self.d._tick_lock()
+        self.assertTrue(self.d.overlay.state.active)
+        self.d._voice.cancel()
+
+
+if __name__ == "__main__":
+    unittest.main()
