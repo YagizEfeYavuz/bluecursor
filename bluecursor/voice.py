@@ -6,12 +6,14 @@ it, then start a headless `claude` or `agy` that may only use BlueCursor.
 
 from __future__ import annotations
 
+import array
 import json
 import os
 import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -28,6 +30,7 @@ RESUME_SEC = 600.0  # a command this soon after the last one continues its sessi
 AGENT_TIMEOUT_S = 300.0
 HINT_CHARS = 70
 MIN_CLIP_BYTES = 16000  # half a second: a tap on the key, not speech
+SILENT_PEAK = 100  # of 32767: a clip that never gets louder holds no speech
 STT_MODEL = "gemini-4-hydrogen-low"  # the quickest one that was tried
 STT_TIMEOUT_S = 60.0
 AGY_MODEL = "gemini-4-hydrogen-low"  # an errand should not wait for the user's slow, deep default
@@ -65,6 +68,21 @@ def clean_transcript(raw: str) -> str:
     """Whisper writes what it hears besides speech in brackets."""
     text = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", raw)
     return " ".join(text.split())
+
+
+def peak(path: Path) -> int | None:
+    """The loudest sample of a recording; None when there is too little of one to tell."""
+    try:
+        clip = path.read_bytes()
+    except OSError:
+        return None
+    at = clip[:128].find(b"data")
+    if at < 0 or len(clip) < MIN_CLIP_BYTES:
+        return None
+    samples = array.array("h", clip[at + 8 : at + 8 + (len(clip) - at - 8) // 2 * 2])
+    if sys.byteorder == "big":
+        samples.byteswap()
+    return max(map(abs, samples), default=0)
 
 
 class Recorder:
@@ -412,10 +430,17 @@ class Voice:
                 self._show(cancelled, t("voice_listening_tap" if self._latched else "voice_listening"))
 
     def _await_sound(self, cancelled: threading.Event) -> None:
-        for _ in range(int(MIC_WAIT_S / 0.05)):
-            if cancelled.wait(0.05) or not self._listening or self.recorder.hears():
-                break
-        self._show_listening(cancelled)
+        waited, warned = 0.0, False
+        while not cancelled.wait(0.05) and self._listening and self._cancelled is cancelled:
+            if self.recorder.hears():
+                self._show_listening(cancelled)
+                return
+            waited += 0.05
+            if not warned and waited >= MIC_WAIT_S:
+                warned = True
+                with self._mutex:
+                    if self._listening and self._cancelled is cancelled:
+                        self._show(cancelled, t("voice_mic_waiting"))
 
     def _refuse(self, message: str) -> dict[str, Any]:
         """A key press has no other way to answer than the pill."""
@@ -437,7 +462,8 @@ class Voice:
                 return {"ok": True, "listening": False}
             if only is None and not self._latched and self._clock() - self._pressed_at < self.tap_s:
                 self._latched = True
-                self._show_listening(self._cancelled)
+                if self.recorder.hears():
+                    self._show_listening(self._cancelled)
                 return {"ok": True, "listening": True}
             return self._end()
 
@@ -448,7 +474,7 @@ class Voice:
         # Lengths only, never what was said: tells a missed key from a silent microphone.
         size = path.stat().st_size if path and path.exists() else 0
         print(f"voice: listened {self._clock() - self._pressed_at:.1f}s, "
-              f"recorded {max(0, size - 44) / 32000:.1f}s", flush=True)
+              f"recorded {max(0, size - 44) / 32000:.1f}s, peak {peak(path) if path else None}", flush=True)
         self._worker = threading.Thread(target=self._run, args=(path, self._cancelled), daemon=True)
         self._worker.start()
         return {"ok": True, "listening": False}
@@ -494,11 +520,14 @@ class Voice:
         try:
             try:
                 self._show(cancelled, t("voice_transcribing"))
-                text = self.transcriber(path) if path else ""
+                loudest = peak(path) if path else None
+                # A model asked to write down silence may invent a sentence, and it would be run.
+                silent = loudest is not None and loudest < SILENT_PEAK
+                text = self.transcriber(path) if path and not silent else ""
             finally:
                 _delete(path)
             if not text:
-                self._show(cancelled, t("voice_not_heard"))
+                self._show(cancelled, t("voice_mic_silent" if silent else "voice_not_heard"))
             elif not cancelled.is_set():
                 self._show(cancelled, t("voice_heard", text=short(text)))
                 if cancelled.wait(self.confirm_s):

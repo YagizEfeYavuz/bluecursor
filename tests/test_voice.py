@@ -157,6 +157,63 @@ class TestKeyAndMicrophone(unittest.TestCase):
             self.assertTrue(r.hears())
 
 
+def clip(level: int, seconds: float = 2.0) -> bytes:
+    """A recording as pw-record writes it, every sample at `level`."""
+    header = b"RIFF\0\0\0\0WAVEfmt " + b"\x10\0\0\0" + b"\x01\0" * 8 + b"data\0\0\0\0"
+    return header + level.to_bytes(2, "little", signed=True) * int(16000 * seconds)
+
+
+class ClipRecorder(FakeRecorder):
+    def __init__(self, data: bytes):
+        super().__init__()
+        self.data = data
+
+    def start(self):
+        super().start()
+        self.path.write_bytes(self.data)
+
+
+class TestSilentMicrophone(unittest.TestCase):
+    def test_a_silent_recording_is_never_turned_into_a_command(self):
+        for level in (0, 5, -5):  # a transcriber makes words up out of these
+            recorder = ClipRecorder(clip(level))
+            v, _, _, agent, ui, _ = make_voice()
+            v.recorder = recorder
+            say(v)
+            self.assertEqual(agent.ran, [], level)
+            self.assertIn(voice_mod.t("voice_mic_silent"), ui.shown, level)
+            self.assertFalse(recorder.path.exists())
+
+    def test_a_recording_with_sound_is_run(self):
+        for level in (3000, -3000):
+            v, _, _, agent, _, _ = make_voice()
+            v.recorder = ClipRecorder(clip(level))
+            say(v)
+            self.assertEqual(len(agent.ran), 1, level)
+
+    def test_listening_is_not_claimed_while_the_microphone_stays_silent(self):
+        v, recorder, _, _, ui, _ = make_voice()
+        recorder.sound.clear()
+        with mock.patch.object(voice_mod, "MIC_WAIT_S", 0.1):
+            v.start()
+            time.sleep(0.5)
+            self.assertEqual(ui.shown[-1], voice_mod.t("voice_mic_waiting"))
+            self.assertNotIn(voice_mod.t("voice_listening"), ui.shown)
+            recorder.sound.set()  # the headset was only slow
+            time.sleep(0.3)
+            self.assertEqual(ui.shown[-1], voice_mod.t("voice_listening"))
+        v.cancel()
+
+    def test_a_tap_on_a_silent_microphone_does_not_claim_to_listen(self):
+        v, recorder, _, _, ui, now = make_voice(tap_s=0.7)
+        recorder.sound.clear()
+        v.start()
+        now[0] += 0.2
+        v.stop()
+        self.assertNotIn(voice_mod.t("voice_listening_tap"), ui.shown)
+        v.cancel()
+
+
 def say(v):
     v.start()
     v.stop()
